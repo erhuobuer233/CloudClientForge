@@ -332,6 +332,11 @@ Info "输出目录: $target"
 # 直接甩给了系统浏览器 —— 那正是云永劫点「网易游戏（开始游戏）」跳浏览器的原因。
 $origin = $uri.GetLeftPart([UriPartial]::Authority)
 $inApp = @("$origin/")
+
+# 同一站点家族：入口是 cloudgame.ds.163.com → 允许 *.ds.163.com（含 cloud.ds.163.com 这类兄弟子域）。
+# 云游戏的「开始游戏」经常跳到兄弟子域，只按 origin 或按同一级路径判断都会被当成外链。
+$hostLabels = $uri.Host.Split('.')
+$inAppHosts = if ($hostLabels.Count -ge 3) { @(($hostLabels[1..($hostLabels.Count - 1)] -join '.')) } else { @($uri.Host) }
 if ($AllowUrls) { $inApp = @($inApp) + $AllowUrls }
 
 # 「点了也别跳浏览器」：品牌外链（网易游戏 / 公司简介 / 隐私政策这类）
@@ -345,6 +350,7 @@ if ($IgnoreUrls) {
 $inApp = @($inApp | Where-Object { $_ } | Select-Object -Unique)
 $inAppJson = '[' + (($inApp | ForEach-Object { '"' + ($_ -replace '"', '\"') + '"' }) -join ', ') + ']'
 $ignoreJson = '[' + (($ignoreList | ForEach-Object { '"' + ($_ -replace '"', '\"') + '"' }) -join ', ') + ']'
+$inAppHostsJson = '[' + (($inAppHosts | ForEach-Object { '"' + ($_ -replace '"', '\"') + '"' }) -join ', ') + ']'
 Info ("客户端内允许的地址: " + ($inApp -join ' , '))
 
 # 「进入游戏」判据要看的元素 id
@@ -397,6 +403,7 @@ $map = @{
     '@@SLUG@@'            = $slug
     '@@IN_APP_PREFIXES@@' = $inAppJson
     '@@IGNORE_URLS@@'     = $ignoreJson
+    '@@IN_APP_HOSTS@@'    = $inAppHostsJson
     '@@GAME_ELEMENT_IDS@@' = $idsJson
     '@@GAME_IDS_JSON@@'   = $idsJson
     '@@BUILT_AT@@'        = $builtAt
