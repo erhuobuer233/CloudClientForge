@@ -155,7 +155,7 @@ powershell -ExecutionPolicy Bypass -File forge.ps1 -Url "..." -Shortcuts
 | `-Out` | 输出目录，默认 `<本目录>\Cloudgame\<网址域名>`（例如 `<安装目录>\Cloudgame\example.com`） |
 | `-ProbeSelectors` | 「进入游戏」要看的画面元素 id，逗号分隔，`#`/`.` 可省。默认 `WelinkGameVideo,gamePlayLayer,gameVideo,game-player,gameCanvas` |
 | `-AllowUrls` | 额外允许留在客户端内的地址（登录域名、支付域名等），可多个 |
-| `-IgnoreUrls` | **点了也不跳浏览器**的域名，逗号分隔（如 `game.163.com,www.163.com`）：云游戏页底部的「网易游戏 / 公司简介 / 隐私政策」这类品牌外链会被静默忽略 |
+| `-InAppUrls` | **白名单**：额外允许在客户端内跳转的域名 / 网址前缀，逗号分隔（如 `cloud.ds.163.com,pay.example.com`）。命中这些域名的页面会在客户端窗口内打开，而不是交给系统浏览器 |
 | `-IconUrl` | 指定图标。默认自动找页面 `<link rel="icon">`，再退回 `/favicon.ico` |
 | `-SkipBuild` | 只生成工程，不打包（快，用于调整参数/改代码） |
 | `-SkipZip` | 不生成 zip |
@@ -289,16 +289,17 @@ node install.js
 现在**整个站点家族都留在客户端里**：入口域名 + 它的兄弟子域（如入口 `cloudgame.ds.163.com`，那么 `cloud.ds.163.com` 也算站内），站内点击、站内换页、开始游戏（哪怕是 `window.open` 新窗口）都在客户端窗口内完成，只有真正的外站链接
 才交给系统浏览器。用旧版本生成的客户端重新生成一次即可。
 
-如果还有**站外**品牌链接（公司简介、隐私政策等）你不想让它弹浏览器，用 `-IgnoreUrls` 静默忽略
-（界面里是对应的「点了不跳浏览器的域名」输入框；注意：站内地址不受这个名单影响）：
+如果还有别的域名你希望**也在客户端里打开**（白名单），用 `-InAppUrls`：
 
 ```powershell
-forge.ps1 -Url "https://cloudgame.ds.163.com/yjwj" -IgnoreUrls "game.163.com,www.163.com"
+forge.ps1 -Url "https://cloudgame.ds.163.com/yjwj" -InAppUrls "cloud.ds.163.com,pay.example.com"
 ```
+
+界面里对应「点了在客户端内跳转的域名」输入框。填纯域名按主机名（含子域）匹配；填 `https://...` 按前缀匹配。
 
 
 规则：填纯域名就按主机名（含子域）匹配；填 `https://...` 就按前缀匹配。被忽略的链接不会跳转、也不会弹浏览器，
-主进程日志里会出现 `[nav] 已忽略外链（-IgnoreUrls）: ...`。
+
 **4.54 提示「需要先安装 Node.js」怎么办？**
 
 生成客户端要用 Node.js 的 npm 去下载 Electron 工具链，所以第一次必须先装一次 Node.js

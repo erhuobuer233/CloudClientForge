@@ -27,7 +27,9 @@ param(
     [string]$ProbeSelectors,
     [string[]]$AllowUrls,
     # 点击后「不跳浏览器也不跳转」的域名，逗号分隔（如 game.163.com,www.163.com）
-    [string]$IgnoreUrls,
+    # 额外允许「在客户端内跳转」的域名 / 网址前缀，逗号分隔（白名单）
+    [Alias('IgnoreUrls')]
+    [string]$InAppUrls,
     [string]$IconUrl,
     [switch]$Force,
     [switch]$SkipBuild,
@@ -69,7 +71,7 @@ if ($Help -or -not $Url) {
     Write-Host '  -Out            输出目录，默认 <本目录>\Cloudgame\<网址域名>'
     Write-Host '  -ProbeSelectors 「进入游戏」判据的画面元素 id，逗号分隔，如 "#gameVideo,#player"'
     Write-Host '  -AllowUrls      额外允许留在客户端内的地址（登录/支付域名等，可多个）'
-    Write-Host '  -IgnoreUrls     点了也不跳浏览器的域名，逗号分隔（如 game.163.com,www.163.com）'
+    Write-Host '  -InAppUrls      额外允许在客户端内跳转的域名，逗号分隔（白名单，如 cloud.ds.163.com）'
     Write-Host '  -IconUrl        指定图标地址'
     Write-Host '  -SkipBuild      只生成工程，不打包 exe'
     Write-Host '  -SkipZip        不生成 zip 分发包'
@@ -339,17 +341,19 @@ $hostLabels = $uri.Host.Split('.')
 $inAppHosts = if ($hostLabels.Count -ge 3) { @(($hostLabels[1..($hostLabels.Count - 1)] -join '.')) } else { @($uri.Host) }
 if ($AllowUrls) { $inApp = @($inApp) + $AllowUrls }
 
-# 「点了也别跳浏览器」：品牌外链（网易游戏 / 公司简介 / 隐私政策这类）
-$ignoreList = @()
-if ($IgnoreUrls) {
-    $ignoreList = @($IgnoreUrls -split '[,;，；\s]+' |
-        Where-Object { $_ -and $_.Trim() } |
-        ForEach-Object { $_.Trim() } |
-        Select-Object -Unique)
+# 额外「在客户端内跳转」的域名 / 网址前缀（白名单）：补进站内规则
+if ($InAppUrls) {
+    $extraInApp = @($InAppUrls -split '[,;，；\s]+' | Where-Object { $_ -and $_.Trim() } | ForEach-Object { $_.Trim() } | Select-Object -Unique)
+    foreach ($item in $extraInApp) {
+        if ($item -match '^https?://') {
+            $inApp = @($inApp) + ($item.TrimEnd('/') + '/')
+        } else {
+            $inAppHosts = @($inAppHosts) + ($item -replace '^\*\.', '').ToLower()
+        }
+    }
 }
 $inApp = @($inApp | Where-Object { $_ } | Select-Object -Unique)
 $inAppJson = '[' + (($inApp | ForEach-Object { '"' + ($_ -replace '"', '\"') + '"' }) -join ', ') + ']'
-$ignoreJson = '[' + (($ignoreList | ForEach-Object { '"' + ($_ -replace '"', '\"') + '"' }) -join ', ') + ']'
 $inAppHostsJson = '[' + (($inAppHosts | ForEach-Object { '"' + ($_ -replace '"', '\"') + '"' }) -join ', ') + ']'
 Info ("客户端内允许的地址: " + ($inApp -join ' , '))
 
@@ -402,7 +406,6 @@ $map = @{
     '@@OFFICIAL_SITE@@'   = (Esc-Js $officialSite)
     '@@SLUG@@'            = $slug
     '@@IN_APP_PREFIXES@@' = $inAppJson
-    '@@IGNORE_URLS@@'     = $ignoreJson
     '@@IN_APP_HOSTS@@'    = $inAppHostsJson
     '@@GAME_ELEMENT_IDS@@' = $idsJson
     '@@GAME_IDS_JSON@@'   = $idsJson

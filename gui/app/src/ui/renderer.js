@@ -13,7 +13,7 @@ const el = {
   iconUrl: $('#iconUrl'),
   probe: $('#probe'),
   allowUrls: $('#allowUrls'),
-  ignoreUrls: $('#ignoreUrls'),
+  inAppUrls: $('#inAppUrls'),
   optShortcuts: $('#optShortcuts'),
   optZip: $('#optZip'),
   optSkipBuild: $('#optSkipBuild'),
@@ -66,7 +66,7 @@ function collectSettings() {
     iconUrl: el.iconUrl.value.trim(),
     probe: el.probe.value.trim(),
     allowUrls: el.allowUrls.value.trim(),
-    ignoreUrls: el.ignoreUrls.value.trim(),
+    inAppUrls: el.inAppUrls.value.trim(),
     shortcuts: el.optShortcuts.checked,
     zip: el.optZip.checked,
     skipBuild: el.optSkipBuild.checked,
@@ -101,7 +101,7 @@ function applySettings(s) {
   el.iconUrl.value = s.iconUrl || '';
   el.probe.value = s.probe || '';
   el.allowUrls.value = s.allowUrls || '';
-  el.ignoreUrls.value = s.ignoreUrls || '';
+  el.inAppUrls.value = s.inAppUrls || s.ignoreUrls || '';
   el.optShortcuts.checked = !!s.shortcuts;
   el.optZip.checked = s.zip !== false;
   el.optSkipBuild.checked = !!s.skipBuild;
@@ -257,7 +257,7 @@ function setRunning(running) {
   el.btnGenerate.disabled = running;
   el.btnGenerate.querySelector('span').textContent = running ? '正在生成…' : '生成客户端';
   el.btnCancel.classList.toggle('hidden', !running);
-  for (const k of ['url', 'name', 'displayName', 'out', 'iconUrl', 'probe', 'allowUrls', 'ignoreUrls']) {
+  for (const k of ['url', 'name', 'displayName', 'out', 'iconUrl', 'probe', 'allowUrls', 'inAppUrls']) {
     el[k].disabled = running || false;
   }
   el.btnPickOut.disabled = running;
@@ -281,7 +281,7 @@ async function generate() {
     iconUrl: el.iconUrl.value.trim() || undefined,
     probe: el.probe.value.trim() || undefined,
     allowUrls: el.allowUrls.value.trim() || undefined,
-    ignoreUrls: el.ignoreUrls.value.trim() || undefined,
+    inAppUrls: el.inAppUrls.value.trim() || undefined,
     shortcuts: el.optShortcuts.checked,
     skipZip: !el.optZip.checked,
     skipBuild: el.optSkipBuild.checked,
@@ -317,7 +317,7 @@ el.url.addEventListener('input', () => {
   saveSettingsSoon();
 });
 
-for (const key of ['name', 'displayName', 'out', 'iconUrl', 'probe', 'allowUrls', 'ignoreUrls']) {
+for (const key of ['name', 'displayName', 'out', 'iconUrl', 'probe', 'allowUrls', 'inAppUrls']) {
   el[key].addEventListener('input', saveSettingsSoon);
 }
 for (const key of ['optShortcuts', 'optZip', 'optSkipBuild', 'optForce']) {
