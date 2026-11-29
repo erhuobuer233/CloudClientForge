@@ -327,10 +327,11 @@ Info "产品名 (exe/目录): $product"
 Info "显示名 (窗口标题): $display"
 Info "输出目录: $target"
 
-# 留在客户端内的地址：入口自己（同源 + 同一级路径），其它交给浏览器
+# 留在客户端内的地址：整个站点（同源）都留在客户端里，只有站外链接才交给浏览器。
+# 之前的规则是「同源 + 同一级路径」，导致站点内部换页（比如点「开始游戏」跳到 /xxx/play）被当成外链，
+# 直接甩给了系统浏览器 —— 那正是云永劫点「网易游戏（开始游戏）」跳浏览器的原因。
 $origin = $uri.GetLeftPart([UriPartial]::Authority)
-$segments = @($uri.AbsolutePath.Trim('/') -split '/' | Where-Object { $_ })
-if ($segments.Count -gt 0) { $inApp = @("$origin/$($segments[0])") } else { $inApp = @("$origin/") }
+$inApp = @("$origin/")
 if ($AllowUrls) { $inApp = @($inApp) + $AllowUrls }
 
 # 「点了也别跳浏览器」：品牌外链（网易游戏 / 公司简介 / 隐私政策这类）
