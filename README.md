@@ -155,6 +155,7 @@ powershell -ExecutionPolicy Bypass -File forge.ps1 -Url "..." -Shortcuts
 | `-Out` | 输出目录，默认 `<本目录>\Cloudgame\<网址域名>`（例如 `<安装目录>\Cloudgame\example.com`） |
 | `-ProbeSelectors` | 「进入游戏」要看的画面元素 id，逗号分隔，`#`/`.` 可省。默认 `WelinkGameVideo,gamePlayLayer,gameVideo,game-player,gameCanvas` |
 | `-AllowUrls` | 额外允许留在客户端内的地址（登录域名、支付域名等），可多个 |
+| `-IgnoreUrls` | **点了也不跳浏览器**的域名，逗号分隔（如 `game.163.com,www.163.com`）：云游戏页底部的「网易游戏 / 公司简介 / 隐私政策」这类品牌外链会被静默忽略 |
 | `-IconUrl` | 指定图标。默认自动找页面 `<link rel="icon">`，再退回 `/favicon.ico` |
 | `-SkipBuild` | 只生成工程，不打包（快，用于调整参数/改代码） |
 | `-SkipZip` | 不生成 zip |
@@ -280,6 +281,19 @@ cd toolchain\node_modules\electron
 node install.js
 ```
 
+**4.53 点页面底部的「网易游戏 / 公司简介」会把浏览器弹出来？**
+
+这是客户端的设计：非游戏页面的链接一律交给系统浏览器，避免在客户端里被导航走、回不到游戏。
+但云游戏页底部那些品牌外链（网易游戏官网、公司简介、隐私政策…）在游戏里点它毫无意义，只会打断你。
+
+用 `-IgnoreUrls` 把它们列出来即可静默忽略（界面里是对应的「点了不跳浏览器的域名」输入框）：
+
+```powershell
+forge.ps1 -Url "https://cloudgame.ds.163.com/yjwj" -IgnoreUrls "game.163.com,www.163.com"
+```
+
+规则：填纯域名就按主机名（含子域）匹配；填 `https://...` 就按前缀匹配。被忽略的链接不会跳转、也不会弹浏览器，
+主进程日志里会出现 `[nav] 已忽略外链（-IgnoreUrls）: ...`。
 **4.54 提示「需要先安装 Node.js」怎么办？**
 
 生成客户端要用 Node.js 的 npm 去下载 Electron 工具链，所以第一次必须先装一次 Node.js

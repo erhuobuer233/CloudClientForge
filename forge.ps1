@@ -26,6 +26,8 @@ param(
     [string]$Out,
     [string]$ProbeSelectors,
     [string[]]$AllowUrls,
+    # 点击后「不跳浏览器也不跳转」的域名，逗号分隔（如 game.163.com,www.163.com）
+    [string]$IgnoreUrls,
     [string]$IconUrl,
     [switch]$Force,
     [switch]$SkipBuild,
@@ -67,6 +69,7 @@ if ($Help -or -not $Url) {
     Write-Host '  -Out            输出目录，默认 <本目录>\Cloudgame\<网址域名>'
     Write-Host '  -ProbeSelectors 「进入游戏」判据的画面元素 id，逗号分隔，如 "#gameVideo,#player"'
     Write-Host '  -AllowUrls      额外允许留在客户端内的地址（登录/支付域名等，可多个）'
+    Write-Host '  -IgnoreUrls     点了也不跳浏览器的域名，逗号分隔（如 game.163.com,www.163.com）'
     Write-Host '  -IconUrl        指定图标地址'
     Write-Host '  -SkipBuild      只生成工程，不打包 exe'
     Write-Host '  -SkipZip        不生成 zip 分发包'
@@ -329,8 +332,18 @@ $origin = $uri.GetLeftPart([UriPartial]::Authority)
 $segments = @($uri.AbsolutePath.Trim('/') -split '/' | Where-Object { $_ })
 if ($segments.Count -gt 0) { $inApp = @("$origin/$($segments[0])") } else { $inApp = @("$origin/") }
 if ($AllowUrls) { $inApp = @($inApp) + $AllowUrls }
+
+# 「点了也别跳浏览器」：品牌外链（网易游戏 / 公司简介 / 隐私政策这类）
+$ignoreList = @()
+if ($IgnoreUrls) {
+    $ignoreList = @($IgnoreUrls -split '[,;，；\s]+' |
+        Where-Object { $_ -and $_.Trim() } |
+        ForEach-Object { $_.Trim() } |
+        Select-Object -Unique)
+}
 $inApp = @($inApp | Where-Object { $_ } | Select-Object -Unique)
 $inAppJson = '[' + (($inApp | ForEach-Object { '"' + ($_ -replace '"', '\"') + '"' }) -join ', ') + ']'
+$ignoreJson = '[' + (($ignoreList | ForEach-Object { '"' + ($_ -replace '"', '\"') + '"' }) -join ', ') + ']'
 Info ("客户端内允许的地址: " + ($inApp -join ' , '))
 
 # 「进入游戏」判据要看的元素 id
@@ -382,6 +395,7 @@ $map = @{
     '@@OFFICIAL_SITE@@'   = (Esc-Js $officialSite)
     '@@SLUG@@'            = $slug
     '@@IN_APP_PREFIXES@@' = $inAppJson
+    '@@IGNORE_URLS@@'     = $ignoreJson
     '@@GAME_ELEMENT_IDS@@' = $idsJson
     '@@GAME_IDS_JSON@@'   = $idsJson
     '@@BUILT_AT@@'        = $builtAt

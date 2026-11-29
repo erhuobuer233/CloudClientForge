@@ -298,6 +298,7 @@ function buildArgs(opts) {
   add('-IconUrl', opts.iconUrl);
   add('-ProbeSelectors', opts.probe);
   if (opts.allowUrls) add('-AllowUrls', opts.allowUrls);
+  if (opts.ignoreUrls) add('-IgnoreUrls', opts.ignoreUrls);
   if (opts.shortcuts) args.push('-Shortcuts');
   if (opts.skipZip) args.push('-SkipZip');
   if (opts.skipBuild) args.push('-SkipBuild');
