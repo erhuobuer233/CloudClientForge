@@ -82,14 +82,57 @@ internal static class PayloadInfo
 
 Write-Host '[3/4] 编译启动器 ...'
 if (Test-Path $out) { Remove-Item $out -Force }
-& $csc /nologo /target:winexe /platform:x64 /optimize+ /utf8output /codepage:65001 `
-    /out:"$out" `
-    /win32icon:"$(Join-Path $root 'app\assets\icon.ico')" `
-    /resource:"$payload",payload.zip `
-    /r:System.IO.Compression.dll /r:System.IO.Compression.FileSystem.dll `
-    /r:System.Windows.Forms.dll /r:System.Drawing.dll `
-    "$build\launcher.cs" "$infoCs"
-if ($LASTEXITCODE -ne 0) { throw "csc 编译失败（exit $LASTEXITCODE）" }
+
+# csc 的 /resource: /win32icon: 在路径含空格时会解析失败（error CS2001），
+# 所以先拷到一个「没有空格」的临时目录，用相对文件名编译，再把 exe 挪回去。
+function New-ScratchDir {
+    $cands = @(
+        (Join-Path $env:SystemDrive ('CCF-Tmp\' + [guid]::NewGuid().ToString('N').Substring(0, 8))),
+        (Join-Path ([System.IO.Path]::GetTempPath()) ('CCF-' + [guid]::NewGuid().ToString('N').Substring(0, 8)))
+    )
+    foreach ($c in $cands) {
+        if (-not $c) { continue }
+        if ($c -match '\s') { continue }
+        try {
+            New-Item -ItemType Directory -Force -Path $c -ErrorAction Stop | Out-Null
+            return $c
+        } catch { }
+    }
+    $tmp = [System.IO.Path]::GetTempPath().TrimEnd('\')
+    $short = (& cmd.exe /c "for %I in ($tmp) do @echo %~sI" 2>$null | Select-Object -First 1)
+    if ($short -and $short -notmatch '\s') {
+        $dir = Join-Path $short ([guid]::NewGuid().ToString('N').Substring(0, 8))
+        New-Item -ItemType Directory -Force -Path $dir | Out-Null
+        return $dir
+    }
+    throw '找不到不含空格的临时目录，请把 CloudClientForge 和输出目录放到没有空格的路径下'
+}
+
+$scratch = New-ScratchDir
+try {
+    Copy-Item (Join-Path $build 'launcher.cs') (Join-Path $scratch 'launcher.cs') -Force
+    Copy-Item $infoCs (Join-Path $scratch 'PayloadInfo.cs') -Force
+    Copy-Item $payload (Join-Path $scratch 'payload.zip') -Force
+    Copy-Item (Join-Path $root 'app\assets\icon.ico') (Join-Path $scratch 'icon.ico') -Force
+
+    Push-Location $scratch
+    $cscArgs = @(
+        '/nologo', '/target:winexe', '/platform:x64', '/optimize+', '/utf8output', '/codepage:65001',
+        '/out:out.exe',
+        '/win32icon:icon.ico',
+        '/resource:payload.zip,payload.zip',
+        '/r:System.IO.Compression.dll', '/r:System.IO.Compression.FileSystem.dll',
+        '/r:System.Windows.Forms.dll', '/r:System.Drawing.dll',
+        'launcher.cs', 'PayloadInfo.cs'
+    )
+    & $csc @cscArgs
+    $code = $LASTEXITCODE
+    Pop-Location
+    if ($code -ne 0) { throw "csc 编译失败（exit $code）" }
+    Move-Item (Join-Path $scratch 'out.exe') $out -Force
+} finally {
+    if (Test-Path $scratch) { Remove-Item $scratch -Recurse -Force -ErrorAction SilentlyContinue }
+}
 
 Write-Host '[4/4] 完成'
 $f = Get-Item $out
