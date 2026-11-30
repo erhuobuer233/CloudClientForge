@@ -90,6 +90,8 @@ $pkg = [ordered]@{
         # 关闭 asar 完整性校验：这样「快速模式」可以只替换 app.asar 而不必重打整个运行时
         disableAsarIntegrity  = $true
         directories           = [ordered]@{ output = '../../_build/gui-release'; buildResources = 'assets' }
+        npmRebuild            = $false
+        buildDependenciesFromSource = $false
         files                 = @('src/**/*', 'assets/icon.png', 'assets/icon.ico', 'package.json')
         win                   = [ordered]@{
             icon         = 'assets/icon.ico'

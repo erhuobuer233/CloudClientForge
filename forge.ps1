@@ -438,6 +438,10 @@ $pkg = [ordered]@{
         electronDist      = "$toolchain\node_modules\electron\dist"
         electronLanguages = @('zh-CN', 'en-US')
         directories       = [ordered]@{ output = '../release'; buildResources = 'assets' }
+        # 生成的应用没有原生模块：关掉 npm / @electron/rebuild 这一步
+        # （否则对方机器上 npm 有问题时会卡在 electron-builder 的 installAppDependencies 处失败）
+        npmRebuild              = $false
+        buildDependenciesFromSource = $false
         files             = @('src/**/*', 'assets/icon.png', 'assets/icon.ico', 'package.json')
         win               = [ordered]@{
             icon         = 'assets/icon.ico'

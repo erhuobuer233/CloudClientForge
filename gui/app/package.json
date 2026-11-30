@@ -21,6 +21,8 @@
                                       "output":  "../../_build/gui-release",
                                       "buildResources":  "assets"
                                   },
+                  "npmRebuild":  false,
+                  "buildDependenciesFromSource":  false,
                   "files":  [
                                 "src/**/*",
                                 "assets/icon.png",

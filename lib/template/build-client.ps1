@@ -19,6 +19,7 @@ $infoCs    = Join-Path $build 'PayloadInfo.cs'
 $out       = Join-Path $root '@@PRODUCT@@.exe'
 $csc       = 'C:\Windows\Microsoft.NET\Framework64\v4.0.30319\csc.exe'
 $toolchain = '@@TOOLCHAIN@@'
+$ebCli     = Join-Path $toolchain 'node_modules\electron-builder\out\cli\cli.js'
 $eb        = Join-Path $toolchain 'node_modules\.bin\electron-builder.cmd'
 
 if (-not (Test-Path $csc)) { throw "找不到 csc.exe：$csc" }
@@ -48,11 +49,37 @@ if (-not $needBuild) {
 }
 
 if ($needBuild) {
-    if (-not (Test-Path $eb)) { throw "找不到 electron-builder：$eb`n请确认生成器的 toolchain 目录还在，或在 app\ 里自行 npm install。" }
+    if (-not (Test-Path $ebCli) -and -not (Test-Path $eb)) {
+        throw "找不到 electron-builder：$eb`n请确认生成器的 toolchain 目录还在，或在 app\ 里自行 npm install。"
+    }
     Write-Host '[0/4] 构建文件夹版（electron-builder）...'
     Remove-Item Env:ELECTRON_RUN_AS_NODE -ErrorAction SilentlyContinue
-    & $eb --win dir --projectDir $app
-    if ($LASTEXITCODE -ne 0) { throw "electron-builder 失败（exit $LASTEXITCODE）" }
+
+    # 优先用 node 直接跑 electron-builder 的 cli.js：不依赖 .bin 垫片，也不依赖 PATH 里的 node
+    $nodeExe = $null
+    $cmdNode = Get-Command node.exe -ErrorAction SilentlyContinue | Select-Object -First 1
+    if ($cmdNode) { $nodeExe = $cmdNode.Source }
+    if (-not $nodeExe) {
+        foreach ($p in @(
+            (Join-Path $env:ProgramFiles 'nodejs\node.exe'),
+            (Join-Path ${env:ProgramFiles(x86)} 'nodejs\node.exe'),
+            (Join-Path $env:LOCALAPPDATA 'Programs\nodejs\node.exe')
+        )) {
+            if ($p -and (Test-Path $p)) { $nodeExe = $p; break }
+        }
+    }
+
+    $built = $false
+    if ($nodeExe -and (Test-Path $ebCli)) {
+        & $nodeExe $ebCli --win dir --projectDir $app
+        if ($LASTEXITCODE -eq 0) { $built = $true }
+        else { Write-Host "      [i] node + cli.js 失败（exit $LASTEXITCODE），改用 electron-builder.cmd 重试" }
+    }
+    if (-not $built -and (Test-Path $eb)) {
+        & $eb --win dir --projectDir $app
+        if ($LASTEXITCODE -eq 0) { $built = $true }
+    }
+    if (-not $built) { throw "electron-builder 失败（exit $LASTEXITCODE）" }
 }
 
 Write-Host '[1/4] 压缩运行环境 ...'
