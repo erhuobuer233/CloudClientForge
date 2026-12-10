@@ -1,5 +1,6 @@
-﻿# 生成 CloudClientForge 自己的图标：圆角渐变方块 + 云朵 + 下载箭头
+﻿# 生成 CloudClientForge 自己的图标：深色圆角方块 + 渐变「C」弧 + 播放三角
 # 输出 app\assets\icon.png + icon.ico（多分辨率）
+# 构图与 _tmp_icons/gen_b.py 一致（那边是设计稿，这里用 GDI+ 复刻，构建时自动生成）
 param(
     [Parameter(Mandatory = $true)][string]$OutDir
 )
@@ -7,13 +8,15 @@ param(
 $ErrorActionPreference = 'Stop'
 Add-Type -AssemblyName System.Drawing
 
-$size = 256
-$bmp = New-Object System.Drawing.Bitmap($size, $size)
+# 超采样：先画 1024，再缩到 256（GDI+ 没有抗锯齿的多次采样，这样边缘更干净）
+$S = 1024
+$bmp = New-Object System.Drawing.Bitmap($S, $S)
 $g = [System.Drawing.Graphics]::FromImage($bmp)
 $g.SmoothingMode = [System.Drawing.Drawing2D.SmoothingMode]::AntiAlias
+$g.InterpolationMode = [System.Drawing.Drawing2D.InterpolationMode]::HighQualityBicubic
+$g.PixelOffsetMode = [System.Drawing.Drawing2D.PixelOffsetMode]::HighQuality
 $g.Clear([System.Drawing.Color]::Transparent)
 
-# ---- 圆角矩形（半径 56）作为外轮廓 ----
 function New-RoundedPath([single]$x, [single]$y, [single]$w, [single]$h, [single]$r) {
     $p = New-Object System.Drawing.Drawing2D.GraphicsPath
     $d = $r * 2
@@ -25,54 +28,112 @@ function New-RoundedPath([single]$x, [single]$y, [single]$w, [single]$h, [single
     return $p
 }
 
-$outer = New-RoundedPath 4 4 248 248 60
-$rect = New-Object System.Drawing.Rectangle(4, 4, 248, 248)
-$c1 = [System.Drawing.Color]::FromArgb(255, 138, 152, 255)   # 靛蓝
-$c2 = [System.Drawing.Color]::FromArgb(255, 186, 130, 255)   # 紫
-$brush = New-Object System.Drawing.Drawing2D.LinearGradientBrush($rect, $c1, $c2, 55.0)
-$g.FillPath($brush, $outer)
-$brush.Dispose()
+function New-RadialGlow([single]$cx, [single]$cy, [single]$radius, [System.Drawing.Color]$color) {
+    $path = New-Object System.Drawing.Drawing2D.GraphicsPath
+    $path.AddEllipse(($cx - $radius), ($cy - $radius), ($radius * 2), ($radius * 2))
+    $br = New-Object System.Drawing.Drawing2D.PathGradientBrush($path)
+    $transparent = [System.Drawing.Color]::FromArgb(0, $color.R, $color.G, $color.B)
+    $br.CenterColor = $color
+    $sc = @()
+    $n = [Math]::Max(1, $path.PointCount)
+    for ($i = 0; $i -lt $n; $i++) { $sc += , $transparent }
+    $br.SurroundColors = $sc
+    $br.SetSigmaBellShape(0.55, 0.95)
+    return @{ Brush = $br; Path = $path }
+}
 
-# 顶部高光
-$g.SetClip($outer)
-$hl = New-Object System.Drawing.Drawing2D.LinearGradientBrush(
-    (New-Object System.Drawing.Rectangle(0, 0, 256, 256)),
-    [System.Drawing.Color]::FromArgb(60, 255, 255, 255),
-    [System.Drawing.Color]::FromArgb(0, 255, 255, 255), 90.0)
-$g.FillRectangle($hl, 0, 0, 256, 256)
-$hl.Dispose()
+# ---- 圆角外轮廓 ----
+$pad = 10
+$outer = New-RoundedPath $pad $pad ($S - 2 * $pad) ($S - 2 * $pad) ($S * 0.235)
 
-# ---- 云朵（白色）----
-$white = New-Object System.Drawing.SolidBrush([System.Drawing.Color]::FromArgb(248, 255, 255, 255))
-$g.FillEllipse($white, 62, 108, 82, 82)
-$g.FillEllipse($white, 104, 84, 86, 86)
-$g.FillEllipse($white, 146, 112, 66, 66)
-$g.FillRectangle($white, 92, 150, 108, 40)
-$white.Dispose()
+$g.SetClip($outer, [System.Drawing.Drawing2D.CombineMode]::Replace)
 
-# ---- 云里的下载箭头（深色）----
-$dark = New-Object System.Drawing.SolidBrush([System.Drawing.Color]::FromArgb(255, 26, 32, 62))
-$g.FillRectangle($dark, 121, 112, 14, 34)
-$arrow = New-Object System.Drawing.Drawing2D.GraphicsPath
-$arrow.AddPolygon(@(
-    (New-Object System.Drawing.Point(100, 142)),
-    (New-Object System.Drawing.Point(156, 142)),
-    (New-Object System.Drawing.Point(128, 176))
+# ---- 背景：深色竖向渐变 ----
+$rect = New-Object System.Drawing.Rectangle(0, 0, $S, $S)
+$bgTop = [System.Drawing.Color]::FromArgb(255, 34, 38, 58)
+$bgBottom = [System.Drawing.Color]::FromArgb(255, 15, 17, 26)
+$bgBrush = New-Object System.Drawing.Drawing2D.LinearGradientBrush($rect, $bgTop, $bgBottom, 90.0)
+$g.FillRectangle($bgBrush, $rect)
+$bgBrush.Dispose()
+
+# ---- 两团柔光（左上偏蓝紫、右下偏粉）----
+$glow1 = New-RadialGlow ($S * 0.18) ($S * 0.12) ($S * 0.85) ([System.Drawing.Color]::FromArgb(110, 116, 132, 255))
+$g.FillPath($glow1.Brush, $glow1.Path)
+$glow1.Brush.Dispose(); $glow1.Path.Dispose()
+
+$glow2 = New-RadialGlow ($S * 0.88) ($S * 0.92) ($S * 0.75) ([System.Drawing.Color]::FromArgb(60, 255, 96, 184))
+$g.FillPath($glow2.Brush, $glow2.Path)
+$glow2.Brush.Dispose(); $glow2.Path.Dispose()
+
+# ---- 「C」弧：渐变描边 + 圆头 ----
+$inset = $S * 0.193
+$arcW = $S - 2 * $inset
+$arcPath = New-Object System.Drawing.Drawing2D.GraphicsPath
+$arcPath.AddArc($inset, $inset, $arcW, $arcW, 40, 280)
+
+$arcPenWidth = $S * 0.093
+$gradRect = New-Object System.Drawing.Rectangle(0, 0, $S, $S)
+$cStart = [System.Drawing.Color]::FromArgb(255, 150, 134, 255)
+$cEnd = [System.Drawing.Color]::FromArgb(255, 86, 214, 255)
+$arcBrush = New-Object System.Drawing.Drawing2D.LinearGradientBrush($gradRect, $cStart, $cEnd, 45.0)
+$arcPen = New-Object System.Drawing.Pen($arcBrush, $arcPenWidth)
+$arcPen.StartCap = [System.Drawing.Drawing2D.LineCap]::Round
+$arcPen.EndCap = [System.Drawing.Drawing2D.LineCap]::Round
+$arcPen.LineJoin = [System.Drawing.Drawing2D.LineJoin]::Round
+
+# 外发光：多描几层低透明度，模拟高斯模糊
+for ($i = 3; $i -ge 1; $i--) {
+    $glowPen = New-Object System.Drawing.Pen([System.Drawing.Color]::FromArgb(12, 140, 150, 255), ($arcPenWidth + $i * ($S * 0.009)))
+    $glowPen.StartCap = [System.Drawing.Drawing2D.LineCap]::Round
+    $glowPen.EndCap = [System.Drawing.Drawing2D.LineCap]::Round
+    $g.DrawPath($glowPen, $arcPath)
+    $glowPen.Dispose()
+}
+
+$g.DrawPath($arcPen, $arcPath)
+$arcPen.Dispose(); $arcBrush.Dispose(); $arcPath.Dispose()
+
+# ---- 播放三角（圆角用「填充 + 同色圆角描边」实现）----
+$cx = $S * 0.508
+$cy = $S * 0.500
+$h = $S * 0.292
+$w = $h * 0.90
+$tri = New-Object System.Drawing.Drawing2D.GraphicsPath
+$tri.AddPolygon(@(
+    (New-Object System.Drawing.PointF(($cx - $w / 2 + $h * 0.06), ($cy - $h / 2))),
+    (New-Object System.Drawing.PointF(($cx + $w / 2), $cy)),
+    (New-Object System.Drawing.PointF(($cx - $w / 2 + $h * 0.06), ($cy + $h / 2)))
 ))
-$g.FillPath($dark, $arrow)
-$arrow.Dispose()
-$dark.Dispose()
+$tri.CloseFigure()
 
-# 底部收边高光（让边角更"实"一点）
+$playTop = [System.Drawing.Color]::FromArgb(255, 255, 255, 255)
+$playBottom = [System.Drawing.Color]::FromArgb(255, 226, 232, 255)
+$playBrush = New-Object System.Drawing.Drawing2D.LinearGradientBrush($rect, $playTop, $playBottom, 90.0)
+$playPen = New-Object System.Drawing.Pen($playBrush, ($S * 0.022))
+$playPen.LineJoin = [System.Drawing.Drawing2D.LineJoin]::Round
+$g.FillPath($playBrush, $tri)
+$g.DrawPath($playPen, $tri)
+$playPen.Dispose(); $playBrush.Dispose(); $tri.Dispose()
+
+# ---- 内描边（一点点高光，让边缘更实）----
 $g.ResetClip()
-$outline = New-Object System.Drawing.Pen([System.Drawing.Color]::FromArgb(60, 255, 255, 255), 2)
-$g.DrawPath($outline, $outer)
-$outline.Dispose()
+$edge = New-Object System.Drawing.Pen([System.Drawing.Color]::FromArgb(40, 255, 255, 255), 3)
+$g.DrawPath($edge, $outer)
+$edge.Dispose()
 $g.Dispose()
 
 # ---- 输出 ----
 New-Item -ItemType Directory -Force -Path $OutDir | Out-Null
-$base = New-Object System.Drawing.Bitmap($bmp, 256, 256)
+
+# 缩到 256 作为基准
+$size = 256
+$base = New-Object System.Drawing.Bitmap($size, $size)
+$bg = [System.Drawing.Graphics]::FromImage($base)
+$bg.InterpolationMode = [System.Drawing.Drawing2D.InterpolationMode]::HighQualityBicubic
+$bg.PixelOffsetMode = [System.Drawing.Drawing2D.PixelOffsetMode]::HighQuality
+$bg.CompositingQuality = [System.Drawing.Drawing2D.CompositingQuality]::HighQuality
+$bg.DrawImage($bmp, 0, 0, $size, $size)
+$bg.Dispose()
 $base.Save((Join-Path $OutDir 'icon.png'), [System.Drawing.Imaging.ImageFormat]::Png)
 
 $sizes = @(16, 24, 32, 48, 64, 128, 256)
@@ -109,4 +170,4 @@ $bw.Flush()
 [System.IO.File]::WriteAllBytes((Join-Path $OutDir 'icon.ico'), $out.ToArray())
 $bw.Dispose(); $out.Dispose(); $base.Dispose(); $bmp.Dispose()
 
-Write-Host "      forge icon: $OutDir (png + ico, $($sizes.Count) sizes)"
+Write-Host "      forge icon: $OutDir (png + ico, $($sizes.Count) sizes, 深色 C + 播放键)"
