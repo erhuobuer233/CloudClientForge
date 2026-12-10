@@ -202,12 +202,15 @@
     }
 
     // 更新：支持排队 + 行内进度条
-    const updatingRows = new Map();   // exePath -> { btn, oldText, bar, fill }
+    const updatingRows = new Map();   // exePath -> { btn, oldText, bar, fill, percent, guard, launch }
+    // 更新期间被推迟的列表刷新（见 refresh()）
+    let pendingRefresh = false;
 
     function attachProgress(item, btn, oldText) {
       let bar = null;
       let fill = null;
-      if (btn && btn.parentElement && btn.parentElement.parentElement) {
+      let launch = null;
+      if (btn && btn.closest) {
         const row = btn.closest('.client');
         if (row) {
           bar = document.createElement('div');
@@ -216,20 +219,32 @@
           fill.className = 'client-progress-fill';
           bar.appendChild(fill);
           row.appendChild(bar);
+          // 更新时 exe 正在重建，先禁用「启动」，免得点了报「文件不存在」
+          launch = row.querySelector('.mini-btn.launch');
+          if (launch) launch.disabled = true;
         }
       }
-      updatingRows.set(item.exePath, { btn, oldText, bar, fill, percent: 0 });
+      // 兜底：万一没收到 done/fail 事件，也别让刷新被永久挂起
+      const guard = setTimeout(() => detachProgress(item.exePath), 10 * 60 * 1000);
+      updatingRows.set(item.exePath, { btn, oldText, bar, fill, percent: 0, guard, launch });
     }
 
     function detachProgress(exePath) {
       const entry = updatingRows.get(exePath);
       if (!entry) return;
+      if (entry.guard) clearTimeout(entry.guard);
       if (entry.bar) entry.bar.remove();
+      if (entry.launch) entry.launch.disabled = false;
       if (entry.btn) {
         entry.btn.disabled = false;
         entry.btn.textContent = entry.oldText || '更新';
       }
       updatingRows.delete(exePath);
+      // 最后一个更新结束：把更新期间攒下的刷新补上
+      if (!updatingRows.size && pendingRefresh) {
+        pendingRefresh = false;
+        setTimeout(() => refresh(), 120);
+      }
     }
 
     function onProgress(p) {
@@ -354,7 +369,7 @@
       }
 
       const btnLaunch = document.createElement('button');
-      btnLaunch.className = 'mini-btn strong';
+      btnLaunch.className = 'mini-btn strong launch';
       btnLaunch.type = 'button';
       btnLaunch.textContent = '启动';
       btnLaunch.addEventListener('click', (e) => {
@@ -404,10 +419,22 @@
 
     async function refresh() {
       if (refreshing) return;
+      // forge 更新时会先把客户端目录删掉再整体重建，这期间扫出来是空的。
+      // 更新还没结束就不重扫，等最后一个更新完成后再刷新（见 detachProgress），
+      // 否则启动器里的卡片会短暂「消失」。
+      if (updatingRows.size > 0) {
+        pendingRefresh = true;
+        return;
+      }
       refreshing = true;
       try {
         closeMenu();
         const list = (await window.forgeGui.listClients()) || [];
+        // 扫描期间刚开始更新：同样别用「空列表」覆盖现有卡片
+        if (updatingRows.size > 0) {
+          pendingRefresh = true;
+          return;
+        }
         if (countEl) countEl.textContent = String(list.length);
         listEl.innerHTML = '';
         if (!list.length) {
