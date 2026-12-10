@@ -1860,3 +1860,23 @@ body {
   background: linear-gradient(90deg, #8b7cff, #56d6ff);
   transition: width 0.3s ease;
 }
+/* 头部按钮在窄窗口下换行，不挤掉「刷新」 */
+.launcher-head {
+  gap: 10px;
+}
+
+.launcher-head-actions {
+  flex-wrap: wrap;
+  justify-content: flex-end;
+  row-gap: 6px;
+}
+
+.launcher-head-actions .mini-btn {
+  padding: 6px 10px;
+  white-space: nowrap;
+}
+
+.launcher-sub {
+  white-space: normal;
+  line-height: 1.45;
+}

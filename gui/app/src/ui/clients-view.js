@@ -134,6 +134,7 @@
     const toast = opts.onToast || makeToast(host);
 
     let refreshing = false;
+    const rowByPath = new Map();
     let openMenu = null;
 
     function closeMenu() {
@@ -166,10 +167,6 @@
         });
         menu.appendChild(b);
       };
-      const claimOn = !!(opts.isClaimEnabled && opts.isClaimEnabled(item));
-      mk((claimOn ? '✓ ' : '') + '自动领取（打开页面即可）', () => {
-        if (opts.onToggleClaim) opts.onToggleClaim(item);
-      });
       mk('重命名', () => doRename(item));
       mk('更换图标', () => doIcon(item));
       mk('删除客户端', () => doDelete(item), true);
@@ -401,6 +398,7 @@
       row.appendChild(meta);
       row.appendChild(actions);
       row.addEventListener('dblclick', () => doLaunch(item));
+      rowByPath.set(item.exePath, { row, item });
       return row;
     }
 
@@ -427,7 +425,27 @@
       }
     }
 
-    return { refresh, toast };
+    async function updateAll() {
+      let list = [];
+      try {
+        list = (await window.forgeGui.listClients()) || [];
+      } catch (_) {
+        return 0;
+      }
+      let queued = 0;
+      for (const item of list) {
+        const entry = rowByPath.get(item.exePath);
+        const btn = entry ? entry.row.querySelector('.mini-btn') : null;
+        attachProgress(item, btn, btn ? btn.textContent : '更新');
+        try {
+          const res = await window.forgeGui.updateClient(item.exePath);
+          if (res && res.ok) queued += 1;
+        } catch (_) {}
+      }
+      return queued;
+    }
+
+    return { refresh, toast, updateAll };
   }
 
   window.CloudClientsView = { mount };

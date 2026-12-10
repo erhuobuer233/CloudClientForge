@@ -18,7 +18,9 @@
   const verText = document.getElementById('verText');
   const updateText = document.getElementById('updateText');
   const btnCheckUpdate = document.getElementById('btnCheckUpdate');
-  const btnClaimAll = document.getElementById('btnClaimAll');
+  const btnSignAll = document.getElementById('btnSignAll');
+  const btnSignSettings = document.getElementById('btnSignSettings');
+  const btnUpdateAll = document.getElementById('btnUpdateAll');
   const btnCleanCache = document.getElementById('btnCleanCache');
   const btnUpdateNow = document.getElementById('btnUpdateNow');
 
@@ -39,11 +41,11 @@
     emptyEl,
     subEl,
     isClaimEnabled,
-    onToggleClaim: (item) => toggleClaim(item),
+
     onRefreshed: (items) => {
-      if (!btnClaimAll) return;
+      if (!btnSignAll) return;
       const any = (items || []).some((it) => isClaimEnabled(it));
-      btnClaimAll.classList.toggle('hidden', !any);
+      btnSignAll.classList.toggle('hidden', !any);
     },
   });
 
@@ -111,7 +113,7 @@
     });
   }
 
-  // ---------------- 自动领取（每个客户端一个开关，开启后点「一键领取」）
+  // ---------------- 一键签到（在「签到设置」里勾选参与的客户端）
   let savedSettings = {};
 
   function claimsMap() {
@@ -131,11 +133,10 @@
     }
   }
 
-  async function toggleClaim(item) {
+  async function setClaimHosts(hosts) {
     await reloadSettings();
-    const m = { ...claimsMap() };
-    if (m[item.host]) delete m[item.host];
-    else m[item.host] = true;
+    const m = {};
+    for (const h of hosts || []) m[h] = true;
     savedSettings.claims = m;
     try {
       await window.forgeGui.saveSettings(savedSettings);
@@ -143,10 +144,84 @@
     view.refresh();
   }
 
-  let claiming = false;
+  let signing = false;
 
-  async function claimAll() {
-    if (claiming) return;
+  async function openSignSettings() {
+    await reloadSettings();
+    let clients = [];
+    try {
+      const res = await window.forgeGui.listClients();
+      clients = Array.isArray(res) ? res : (res && res.items) || [];
+    } catch (_) {}
+    if (!clients.length) {
+      alert('还没有任何客户端');
+      return;
+    }
+    const checked = claimsMap();
+    const overlay = document.createElement('div');
+    overlay.className = 'overlay';
+    overlay.innerHTML = `
+      <div class="dialog" role="dialog" aria-modal="true">
+        <div class="dialog-title">签到设置</div>
+        <div class="dialog-body">勾选需要「一键签到」的客户端（打开页面即可自动签到，不会弹窗）。</div>
+        <div class="cache-list"></div>
+        <div class="dialog-actions">
+          <button class="mini-btn" data-act="cancel" type="button">取消</button>
+          <button class="mini-btn strong" data-act="ok" type="button">保存</button>
+        </div>
+      </div>`;
+    const listEl = overlay.querySelector('.cache-list');
+    for (const item of clients) {
+      const row = document.createElement('label');
+      row.className = 'cache-item';
+      row.innerHTML = '<input type="checkbox" /><span class="cache-name"></span><span class="cache-size"></span>';
+      const cb = row.querySelector('input');
+      cb.checked = !!checked[item.host];
+      cb.dataset.host = item.host;
+      row.querySelector('.cache-name').textContent = item.name || item.host;
+      row.querySelector('.cache-size').textContent = item.host;
+      listEl.appendChild(row);
+    }
+    const close = () => {
+      overlay.classList.remove('show');
+      setTimeout(() => overlay.remove(), 160);
+    };
+    overlay.addEventListener('click', async (e) => {
+      const act = e.target && e.target.dataset && e.target.dataset.act;
+      if (e.target === overlay) return close();
+      if (act === 'cancel') return close();
+      if (act === 'ok') {
+        const hosts = [...listEl.querySelectorAll('input[type=checkbox]')]
+          .filter((c) => c.checked)
+          .map((c) => c.dataset.host);
+        await setClaimHosts(hosts);
+        close();
+        view.refresh();
+      }
+    });
+    document.getElementById('window').appendChild(overlay);
+    requestAnimationFrame(() => overlay.classList.add('show'));
+  }
+
+  async function updateAll() {
+    if (btnUpdateAll) {
+      btnUpdateAll.disabled = true;
+      btnUpdateAll.textContent = '排队中…';
+    }
+    try {
+      const n = await view.updateAll();
+      if (btnUpdateAll) btnUpdateAll.textContent = n ? '已排队 ' + n + ' 个' : '一键更新';
+    } finally {
+      setTimeout(() => {
+        if (btnUpdateAll) {
+          btnUpdateAll.disabled = false;
+          btnUpdateAll.textContent = '一键更新';
+        }
+      }, 2500);
+    }
+  }
+  async function signAll() {
+    if (signing) return;
     await reloadSettings();
     let clients = [];
     try {
@@ -156,17 +231,17 @@
     const targets = clients.filter(isClaimEnabled);
     if (!targets.length) return;
 
-    claiming = true;
-    if (btnClaimAll) {
-      btnClaimAll.disabled = true;
-      btnClaimAll.textContent = '领取中…';
+    signing = true;
+    if (btnSignAll) {
+      btnSignAll.disabled = true;
+      btnSignAll.textContent = '签到中…';
     }
     let done = 0;
     const unsub = window.forgeGui.onClaimProgress((p) => {
       if (!p) return;
       if (p.stage === 'done' || p.stage === 'fail') {
         done += 1;
-        if (btnClaimAll) btnClaimAll.textContent = '领取中 ' + done + '/' + targets.length;
+        if (btnSignAll) btnSignAll.textContent = '签到中 ' + done + '/' + targets.length;
       }
     });
     try {
@@ -175,16 +250,16 @@
       const okCount = results.filter((r) => r.ok).length;
       const failed = results.filter((r) => !r.ok);
       if (failed.length) {
-        alert('领取完成：成功 ' + okCount + ' / ' + results.length + '\n\n失败：' + failed.map((r) => (r.name || '?') + '（' + (r.error || '未知') + '）').join('\n'));
+        alert('签到完成：成功 ' + okCount + ' / ' + results.length + '\n\n失败：' + failed.map((r) => (r.name || '?') + '（' + (r.error || '未知') + '）').join('\n'));
       }
     } catch (err) {
-      alert('领取失败：' + ((err && err.message) || '未知错误'));
+      alert('签到失败：' + ((err && err.message) || '未知错误'));
     } finally {
       if (typeof unsub === 'function') unsub();
-      claiming = false;
-      if (btnClaimAll) {
-        btnClaimAll.disabled = false;
-        btnClaimAll.textContent = '一键领取';
+      signing = false;
+      if (btnSignAll) {
+        btnSignAll.disabled = false;
+        btnSignAll.textContent = '一键签到';
       }
     }
   }
@@ -251,7 +326,7 @@
     requestAnimationFrame(() => overlay.classList.add('show'));
   }
 
-  if (btnClaimAll) btnClaimAll.addEventListener('click', () => claimAll());
+  if (btnSignAll) btnSignAll.addEventListener('click', () => signAll());
   function fmtMB(n) {
     return (n / 1024 / 1024).toFixed(1) + ' MB';
   }
@@ -321,6 +396,8 @@
   }
 
   if (btnUpdateNow) btnUpdateNow.addEventListener('click', () => startUpdate());
+  if (btnSignSettings) btnSignSettings.addEventListener('click', () => openSignSettings());
+  if (btnUpdateAll) btnUpdateAll.addEventListener('click', () => updateAll());
   if (btnCleanCache) btnCleanCache.addEventListener('click', () => openCacheDialog());
   (async function init() {
     try {
