@@ -88,18 +88,36 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           $tag = "v$env:VERSION"
+          $title = "CloudClientForge v$env:VERSION · Windows 便携版"
           $asset = "release-assets/CloudClientForge-v$env:VERSION-win-x64.zip"
           $notes = "release-assets/RELEASE_NOTES.md"
           if (-not (Test-Path $asset)) { throw "找不到资产：$asset" }
           if (-not (Test-Path $notes)) { throw "找不到说明：$notes" }
 
-          $exists = git tag -l $tag
-          if ($exists) {
-            Write-Host "使用已存在的 tag：$tag"
-            gh release create $tag $asset --title "CloudClientForge v$env:VERSION · Windows 便携版" --notes-file $notes
-          } else {
-            Write-Host "创建新 tag：$tag（基于默认分支）"
-            gh release create $tag $asset --title "CloudClientForge v$env:VERSION · Windows 便携版" --notes-file $notes --target main
+          # GitHub 的 POST /releases 偶尔会返回 HTTP 500（v1.4.2 发布时连续遇到两次），
+          # 所以这里重试几次；如果 release 其实已经建好、只是附件没传上，就改用 upload 补传。
+          $created = $false
+          for ($i = 1; $i -le 4; $i++) {
+            if (git tag -l $tag) {
+              Write-Host "使用已存在的 tag：$tag（第 $i 次尝试）"
+              gh release create $tag $asset --title $title --notes-file $notes
+            } else {
+              Write-Host "创建新 tag：$tag（基于默认分支，第 $i 次尝试）"
+              gh release create $tag $asset --title $title --notes-file $notes --target main
+            }
+            if ($LASTEXITCODE -eq 0) { $created = $true; break }
+            Write-Host "[!] gh release create 失败（exit $LASTEXITCODE），10 秒后重试…"
+            Start-Sleep -Seconds 10
+          }
+          if (-not $created) {
+            gh release view $tag *> $null
+            if ($LASTEXITCODE -eq 0) {
+              Write-Host "release 已存在，改用 gh release upload 补传附件"
+              gh release upload $tag $asset --clobber
+              if ($LASTEXITCODE -ne 0) { throw '附件上传失败' }
+            } else {
+              throw 'gh release create 连续失败'
+            }
           }
 
       - name: Summary
