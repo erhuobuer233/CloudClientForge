@@ -20,7 +20,7 @@ const {
 } = require('electron');
 const path = require('node:path');
 const fs = require('node:fs');
-const { spawn, execFile } = require('node:child_process');
+const { spawn, execFile, execFileSync } = require('node:child_process');
 const https = require('node:https');
 
 const PRODUCT = 'CloudClientForge';
@@ -148,7 +148,7 @@ function createWindow() {
   mainWindow.on('close', (e) => {
     if (tray && !app.isQuitting) {
       e.preventDefault();
-      mainWindow.hide();
+      hideToTray(mainWindow);
     }
   });
 
@@ -172,14 +172,37 @@ let launcherWindow = null;
 let tray = null;
 
 /** 启动器是主窗口：双击 exe / 第二次启动 / 托盘点击都聚焦它 */
+/**
+ * 收起到托盘：窗口如果是最小化状态，先 restore 再 hide。
+ * 直接 hide 一个最小化的窗口会留下"任务栏按钮还在但点了没反应"的状态（用户反馈的卡住）。
+ */
+function hideToTray(win) {
+  if (!win || win.isDestroyed()) return;
+  try {
+    if (win.isMinimized()) win.restore();
+  } catch (_) {}
+  win.hide();
+  try {
+    win.setSkipTaskbar(true);
+  } catch (_) {}
+}
+
+/** 从托盘/二次启动恢复窗口：无论是否"最小化"都先 restore */
+function showFromTray(win) {
+  if (!win || win.isDestroyed()) return;
+  try {
+    win.setSkipTaskbar(false);
+  } catch (_) {}
+  if (win.isMinimized()) win.restore();
+  win.show();
+  win.focus();
+}
 function showLauncherWindow() {
   if (!launcherWindow || launcherWindow.isDestroyed()) {
     createLauncherWindow();
     return;
   }
-  if (launcherWindow.isMinimized()) launcherWindow.restore();
-  launcherWindow.show();
-  launcherWindow.focus();
+  showFromTray(launcherWindow);
 }
 
 function showMainWindow() {
@@ -187,16 +210,13 @@ function showMainWindow() {
     createWindow();
     return;
   }
-  if (mainWindow.isMinimized()) mainWindow.restore();
-  mainWindow.show();
-  mainWindow.focus();
+  showFromTray(mainWindow);
 }
 
 /** 独立的小启动面板：不生成也能当「游戏启动器」用 */
 function createLauncherWindow() {
   if (launcherWindow && !launcherWindow.isDestroyed()) {
-    launcherWindow.show();
-    launcherWindow.focus();
+    showFromTray(launcherWindow);
     return;
   }
 
@@ -229,7 +249,7 @@ function createLauncherWindow() {
   launcherWindow.on('close', (e) => {
     if (tray && !app.isQuitting) {
       e.preventDefault();
-      launcherWindow.hide();
+      hideToTray(launcherWindow);
     }
   });
   launcherWindow.on('closed', () => {
@@ -1025,11 +1045,29 @@ ipcMain.handle('gui:delete-caches', (_e, targets) => {
       results.push({ path: abs, ok: false, error: '路径不安全，已跳过' });
       continue;
     }
+    let firstErr = null;
     try {
-      fs.rmSync(abs, { recursive: true, force: true, maxRetries: 3 });
-      results.push({ path: abs, ok: true });
+      fs.rmSync(abs, { recursive: true, force: true, maxRetries: 3, retryDelay: 120 });
     } catch (err) {
-      results.push({ path: abs, ok: false, error: (err && err.message) || String(err) });
+      firstErr = err;
+      // 有些文件被占用/只读时 Node 删不掉，退回系统 rmdir 再试一次
+      try {
+        execFileSync('cmd.exe', ['/c', 'rmdir', '/s', '/q', abs], { windowsHide: true, timeout: 30000 });
+      } catch (_) {}
+    }
+    if (!fs.existsSync(abs)) {
+      results.push({ path: abs, ok: true });
+    } else {
+      const own = abs.toLowerCase() === path.join(process.env.LOCALAPPDATA || '', 'CloudClientForgeDesktop').toLowerCase();
+      results.push({
+        path: abs,
+        ok: false,
+        error: own
+          ? '这是本程序自己的运行缓存，正在使用中；退出 CloudClientForge 后再删，或直接忽略（下次启动会复用）'
+          : ((firstErr && firstErr.code === 'EPERM' || firstErr && firstErr.code === 'EBUSY')
+              ? '文件被占用或被安全软件拦截（受控文件夹访问 / 杀软），可尝试以管理员身份运行后再删'
+              : (firstErr && firstErr.message) || '未知错误'),
+      });
     }
   }
   return { ok: results.every((r) => r.ok), results };
