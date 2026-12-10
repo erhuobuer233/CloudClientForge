@@ -44,7 +44,7 @@ $ProgressPreference = 'SilentlyContinue'
 
 $forgeRoot = $PSScriptRoot
 # 版本号：优先读同目录的 VERSION 文件（发版时只改这一处），否则用兜底值
-$FORGE_VERSION = '1.4.1'
+$FORGE_VERSION = '1.4.2'
 $versionFile = Join-Path $forgeRoot 'VERSION'
 if (Test-Path $versionFile) {
     $v = (Get-Content $versionFile -First 1 -ErrorAction SilentlyContinue)
