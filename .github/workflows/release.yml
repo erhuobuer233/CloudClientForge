@@ -94,6 +94,13 @@ jobs:
           if (-not (Test-Path $asset)) { throw "找不到资产：$asset" }
           if (-not (Test-Path $notes)) { throw "找不到说明：$notes" }
 
+          # 如果 release 已经存在（例如手动用 API 发布过），直接跳过，避免覆盖或报红
+          gh release view $tag *> $null
+          if ($LASTEXITCODE -eq 0) {
+            Write-Host "release $tag 已存在，跳过创建"
+            exit 0
+          }
+
           # GitHub 的 POST /releases 偶尔会返回 HTTP 500（v1.4.2 发布时连续遇到两次），
           # 所以这里重试几次；如果 release 其实已经建好、只是附件没传上，就改用 upload 补传。
           $created = $false
