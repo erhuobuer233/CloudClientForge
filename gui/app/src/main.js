@@ -387,6 +387,12 @@ function startForge(opts, event) {
 
 // ---------------------------------------------------------------- 已生成的客户端（启动器）
 
+// 更新时 forge 会先把 Cloudgame\<域名>\ 整个删掉再重建，这期间扫描结果里没有它。
+// 用最后一次扫描的快照把「正在更新」的客户端补回列表，这样启动器怎么刷新、
+// 甚至关掉窗口重新打开，卡片都不会消失。
+const clientCache = new Map();     // exePath -> 上一次扫描到的 item
+const updatingPaths = new Set();   // 正在排队 / 更新中的 exePath
+
 /** 扫描 <forgeRoot>\Cloudgame\<host>\*.exe，返回可启动的客户端列表 */
 function listClients() {
   if (!forgeRoot) return [];
@@ -446,7 +452,7 @@ function listClients() {
         if (m) url = m[1];
       } catch (_) {}
 
-      items.push({
+      const item = {
         host: h.name,
         name: f.replace(/\.exe$/i, ''),
         exePath,
@@ -458,9 +464,20 @@ function listClients() {
         url,
         outdated: !clientVersion || clientVersion !== APP_VERSION,
         canUpdate: !!url,
-      });
+      };
+      clientCache.set(exePath, item);
+      items.push(item);
     }
   }
+
+  // 目录此刻可能正被删掉重建：用缓存补一条，标记 updating 让界面保持原样
+  for (const p of updatingPaths) {
+    if (!items.some((it) => it.exePath === p)) {
+      const cached = clientCache.get(p);
+      if (cached) items.push({ ...cached, updating: true });
+    }
+  }
+
   items.sort((a, b) => b.mtime - a.mtime);
   return items;
 }
@@ -1070,6 +1087,7 @@ function pumpUpdateQueue() {
       job.resolve({ ok: false, error: (err && err.message) || String(err) });
     } finally {
       updateRunner = null;
+      updatingPaths.delete(job.exePath);
       if (job.notify) job.notify(job.exePath, 100, 'finished', '');
       pumpUpdateQueue();
     }
@@ -1086,6 +1104,7 @@ ipcMain.handle('gui:client-update', async (e, exePath) => {
     return { ok: false, error: (err && err.message) || String(err) };
   }
   const dir = path.dirname(p);
+  if (updatingPaths.has(p)) return { ok: false, queued: true, error: '正在更新中' };
 
   let url = null;
   try {
@@ -1108,6 +1127,7 @@ ipcMain.handle('gui:client-update', async (e, exePath) => {
   const position = updateQueue.length + (updateRunner ? 1 : 0) + 1;
 
   updateQueue.push({ id, exePath: p, dir, url, forge, notify, resolve: () => {} });
+  updatingPaths.add(p);
   pumpUpdateQueue();
   return { ok: true, queued: true, position };
 });

@@ -180,6 +180,10 @@
     }
 
     async function doLaunch(item) {
+      if (item.updating || updatingRows.has(item.exePath)) {
+        toast('正在更新中，更新完成后再启动', 'error');
+        return;
+      }
       const res = await window.forgeGui.launchClient(item.exePath);
       if (res && res.ok) toast('已启动：' + item.name);
       else toast('启动失败：' + ((res && res.error) || '未知错误'), 'error');
@@ -203,8 +207,6 @@
 
     // 更新：支持排队 + 行内进度条
     const updatingRows = new Map();   // exePath -> { btn, oldText, bar, fill, percent, guard, launch }
-    // 更新期间被推迟的列表刷新（见 refresh()）
-    let pendingRefresh = false;
 
     function attachProgress(item, btn, oldText) {
       let bar = null;
@@ -224,7 +226,7 @@
           if (launch) launch.disabled = true;
         }
       }
-      // 兜底：万一没收到 done/fail 事件，也别让刷新被永久挂起
+      // 兜底：万一没收到 done/fail 事件，也别让进度条永久占着
       const guard = setTimeout(() => detachProgress(item.exePath), 10 * 60 * 1000);
       updatingRows.set(item.exePath, { btn, oldText, bar, fill, percent: 0, guard, launch });
     }
@@ -240,10 +242,40 @@
         entry.btn.textContent = entry.oldText || '更新';
       }
       updatingRows.delete(exePath);
-      // 最后一个更新结束：把更新期间攒下的刷新补上
-      if (!updatingRows.size && pendingRefresh) {
-        pendingRefresh = false;
-        setTimeout(() => refresh(), 120);
+    }
+
+    /**
+     * 列表重新渲染后，把还在更新的行接上进度条。
+     * 刷新可以随时发生（包括更新期间），这样「更新完一个就能立刻用一个」，
+     * 不用等整条队列跑完。
+     */
+    function syncRowProgress() {
+      for (const [exePath, entry] of updatingRows) {
+        const rec = rowByPath.get(exePath);
+        if (!rec) continue;
+        const row = rec.row;
+        const btn = row.querySelector('.mini-btn.update');
+        if (btn) {
+          entry.btn = btn;
+          btn.disabled = true;
+          btn.textContent = '更新 ' + entry.percent + '%';
+        }
+        const launch = row.querySelector('.mini-btn.launch');
+        if (launch) {
+          entry.launch = launch;
+          launch.disabled = true;
+        }
+        if (!entry.bar || !entry.bar.isConnected) {
+          const bar = document.createElement('div');
+          bar.className = 'client-progress';
+          const fill = document.createElement('div');
+          fill.className = 'client-progress-fill';
+          bar.appendChild(fill);
+          row.appendChild(bar);
+          entry.bar = bar;
+          entry.fill = fill;
+        }
+        if (entry.fill) entry.fill.style.width = entry.percent + '%';
       }
     }
 
@@ -255,6 +287,8 @@
       if (entry.btn && entry.percent < 100) entry.btn.textContent = '更新 ' + entry.percent + '%';
       if (p.stage === 'done' || p.stage === 'fail') {
         setTimeout(() => detachProgress(p.exePath), 600);
+        // 这个客户端更新完了就立刻刷新，让它马上能用（其它还在更新的行会由
+        // syncRowProgress 重新接上进度条）
         if (p.stage === 'done') setTimeout(() => refresh(), 700);
       }
     }
@@ -366,12 +400,19 @@
           e.stopPropagation();
           doUpdate(item, btnUpdate);
         });
+        // 主进程把「正在更新」的客户端补回列表时（比如关掉窗口又打开），
+        // 直接显示成更新中的样子
+        if (item.updating) {
+          btnUpdate.disabled = true;
+          btnUpdate.textContent = '更新中…';
+        }
       }
 
       const btnLaunch = document.createElement('button');
       btnLaunch.className = 'mini-btn strong launch';
       btnLaunch.type = 'button';
       btnLaunch.textContent = '启动';
+      if (item.updating) btnLaunch.disabled = true;
       btnLaunch.addEventListener('click', (e) => {
         e.stopPropagation();
         doLaunch(item);
@@ -419,33 +460,24 @@
 
     async function refresh() {
       if (refreshing) return;
-      // forge 更新时会先把客户端目录删掉再整体重建，这期间扫出来是空的。
-      // 更新还没结束就不重扫，等最后一个更新完成后再刷新（见 detachProgress），
-      // 否则启动器里的卡片会短暂「消失」。
-      if (updatingRows.size > 0) {
-        pendingRefresh = true;
-        return;
-      }
       refreshing = true;
       try {
         closeMenu();
         const list = (await window.forgeGui.listClients()) || [];
-        // 扫描期间刚开始更新：同样别用「空列表」覆盖现有卡片
-        if (updatingRows.size > 0) {
-          pendingRefresh = true;
-          return;
-        }
         if (countEl) countEl.textContent = String(list.length);
         listEl.innerHTML = '';
+        rowByPath.clear();
         if (!list.length) {
           if (emptyEl) emptyEl.classList.remove('hidden');
           if (subEl) subEl.textContent = '从 Cloudgame\\ 扫到的成品，双击卡片或点「启动」直接运行';
+          syncRowProgress();
           if (opts.onRefreshed) opts.onRefreshed(list);
           return;
         }
         if (emptyEl) emptyEl.classList.add('hidden');
         if (subEl) subEl.textContent = `共 ${list.length} 个 · 双击卡片或点「启动」直接运行`;
         for (const item of list) listEl.appendChild(buildRow(item));
+        syncRowProgress();
         if (opts.onRefreshed) opts.onRefreshed(list);
       } finally {
         refreshing = false;
@@ -460,7 +492,7 @@
       } catch (_) {
         return 0;
       }
-      const targets = list.filter((it) => it.outdated && it.canUpdate);
+      const targets = list.filter((it) => it.outdated && it.canUpdate && !it.updating);
       const manual = list.filter((it) => it.outdated && !it.canUpdate);
       let queued = 0;
       for (const item of targets) {
