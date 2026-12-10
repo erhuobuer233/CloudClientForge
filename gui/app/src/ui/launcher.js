@@ -20,6 +20,7 @@
   const btnCheckUpdate = document.getElementById('btnCheckUpdate');
   const btnClaimAll = document.getElementById('btnClaimAll');
   const btnCleanCache = document.getElementById('btnCleanCache');
+  const btnUpdateNow = document.getElementById('btnUpdateNow');
 
   let theme = 'dark';
 
@@ -64,6 +65,8 @@
   }
 
   let updateUrl = null;
+  let latestInfo = null;
+  let updating = false;
 
   async function checkUpdate() {
     if (!updateText) return;
@@ -76,12 +79,19 @@
         if (verText) verText.textContent = 'v' + res.current;
         if (res.newer) {
           updateUrl = res.url;
-          updateText.textContent = '发现新版本 v' + res.latest + ' · 点这里';
+          latestInfo = res;
+          updateText.textContent = '发现新版本 v' + res.latest;
           updateText.classList.add('new');
           updateText.title = res.url;
+          if (btnUpdateNow && res.zipUrl) {
+            btnUpdateNow.classList.remove('hidden');
+            btnUpdateNow.textContent = '立即更新';
+          }
         } else {
           updateText.textContent = '已是最新版本';
           updateUrl = null;
+          latestInfo = null;
+          if (btnUpdateNow) btnUpdateNow.classList.add('hidden');
         }
       } else {
         updateText.textContent = '暂时无法检查更新';
@@ -242,6 +252,75 @@
   }
 
   if (btnClaimAll) btnClaimAll.addEventListener('click', () => claimAll());
+  function fmtMB(n) {
+    return (n / 1024 / 1024).toFixed(1) + ' MB';
+  }
+
+  async function startUpdate() {
+    if (updating || !latestInfo) return;
+    updating = true;
+    if (btnUpdateNow) {
+      btnUpdateNow.disabled = true;
+      btnUpdateNow.textContent = '更新中…';
+    }
+    const overlay = document.createElement('div');
+    overlay.className = 'overlay show';
+    overlay.innerHTML = `
+      <div class="dialog" role="dialog" aria-modal="true">
+        <div class="dialog-title">正在更新到 v${latestInfo.latest}</div>
+        <div class="dialog-body update-hint">下载中…</div>
+        <div class="update-bar"><div class="update-bar-fill" style="width:0%"></div></div>
+        <div class="dialog-actions">
+          <button class="mini-btn" data-act="close" type="button">关闭</button>
+        </div>
+      </div>`;
+    const hint = overlay.querySelector('.update-hint');
+    const fill = overlay.querySelector('.update-bar-fill');
+    overlay.querySelector('[data-act=close]').addEventListener('click', () => {
+      if (!updating) overlay.remove();
+    });
+    document.getElementById('window').appendChild(overlay);
+
+    const unsub = window.forgeGui.onUpdateProgress((p) => {
+      if (!p) return;
+      const stageText = {
+        download: '下载中',
+        verify: '校验 SHA256',
+        extract: '解压',
+        apply: '覆盖文件',
+        done: '完成，即将重启',
+      }[p.stage] || p.stage;
+      if (p.stage === 'download' && p.total) {
+        hint.textContent = stageText + ' ' + fmtMB(p.got) + ' / ' + fmtMB(p.total);
+      } else {
+        hint.textContent = stageText + (p.percent ? ' ' + p.percent + '%' : '…');
+      }
+      fill.style.width = (p.percent || 0) + '%';
+    });
+
+    try {
+      const res = await window.forgeGui.updateRun(latestInfo);
+      if (!res || !res.ok) {
+        hint.textContent = '更新失败：' + ((res && res.error) || '未知错误');
+        fill.style.background = '#f87171';
+        updating = false;
+        if (btnUpdateNow) {
+          btnUpdateNow.disabled = false;
+          btnUpdateNow.textContent = '重试更新';
+        }
+      } else {
+        hint.textContent = '更新完成，正在重启…';
+        fill.style.width = '100%';
+      }
+    } catch (err) {
+      hint.textContent = '更新失败：' + ((err && err.message) || '未知错误');
+      updating = false;
+    } finally {
+      if (typeof unsub === 'function') unsub();
+    }
+  }
+
+  if (btnUpdateNow) btnUpdateNow.addEventListener('click', () => startUpdate());
   if (btnCleanCache) btnCleanCache.addEventListener('click', () => openCacheDialog());
   (async function init() {
     try {

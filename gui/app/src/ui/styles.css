@@ -1814,3 +1814,26 @@ body {
   background: rgba(20, 24, 40, 0.04);
   border-color: rgba(60, 70, 120, 0.14);
 }
+/* 自更新进度 */
+.update-bar {
+  height: 8px;
+  border-radius: 999px;
+  background: rgba(255, 255, 255, 0.10);
+  overflow: hidden;
+  margin: 6px 0 14px;
+}
+
+.update-bar-fill {
+  height: 100%;
+  width: 0%;
+  border-radius: 999px;
+  background: linear-gradient(90deg, #8b7cff, #56d6ff);
+  transition: width 0.25s ease;
+}
+
+.update-hint {
+  min-height: 18px;
+  color: var(--muted);
+  font-size: 12.5px;
+  margin-bottom: 8px;
+}

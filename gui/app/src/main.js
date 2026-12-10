@@ -556,6 +556,182 @@ ipcMain.handle('gui:check-node', async () => {
   return { ok: !reason, node, npm, minNode, reason };
 });
 
+// ---------------------------------------------------------------- 自更新（下载 -> 校验 -> 覆盖 -> 重启）
+
+const UPDATE_ROOT = path.join(app.getPath('userData'), 'update');
+let updateAbort = null;
+
+function httpsDownload(url, destFile, onProgress) {
+  return new Promise((resolve, reject) => {
+    const go = (u, depth) => {
+      if (depth > 6) return reject(new Error('重定向次数过多'));
+      let req;
+      try {
+        req = https.get(u, { headers: { 'User-Agent': 'CloudClientForge', Accept: '*/*' }, timeout: 30000 }, (res) => {
+          const code = res.statusCode || 0;
+          if (code >= 300 && code < 400 && res.headers.location) {
+            res.resume();
+            return go(new URL(res.headers.location, u).toString(), depth + 1);
+          }
+          if (code !== 200) {
+            res.resume();
+            return reject(new Error('下载失败 HTTP ' + code));
+          }
+          const total = Number(res.headers['content-length'] || 0);
+          let got = 0;
+          const out = fs.createWriteStream(destFile);
+          res.on('data', (buf) => {
+            got += buf.length;
+            if (onProgress) onProgress(got, total);
+          });
+          res.pipe(out);
+          out.on('finish', () => out.close(() => resolve({ bytes: got, total })));
+          out.on('error', reject);
+          res.on('error', reject);
+        });
+        req.on('timeout', () => { req.destroy(); reject(new Error('下载超时')); });
+        req.on('error', reject);
+        if (updateAbort) updateAbort.push(req);
+      } catch (err) {
+        reject(err);
+      }
+    };
+    go(url, 0);
+  });
+}
+
+function sha256File(file) {
+  const h = require('node:crypto').createHash('sha256');
+  const buf = fs.readFileSync(file);
+  h.update(buf);
+  return h.digest('hex').toUpperCase();
+}
+
+function runPowerShell(script) {
+  return new Promise((resolve) => {
+    const cp = spawn('powershell.exe', ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-Command', script], {
+      windowsHide: true,
+      env: { ...process.env, ELECTRON_RUN_AS_NODE: '' },
+    });
+    let out = '';
+    cp.stdout.on('data', (b) => (out += b.toString('utf8')));
+    cp.stderr.on('data', (b) => (out += b.toString('utf8')));
+    cp.on('error', () => resolve(-1));
+    cp.on('exit', (c) => resolve(c));
+  });
+}
+
+ipcMain.handle('gui:update-run', async (e, info) => {
+  const send = (stage, percent, extra) => {
+    try {
+      if (!e.sender.isDestroyed()) e.sender.send('gui:update-progress', { stage, percent, ...extra });
+    } catch (_) {}
+  };
+  const zipUrl = info && info.zipUrl;
+  const expectSha = info && info.sha256;
+  const version = (info && info.latest) || 'new';
+  if (!zipUrl) return { ok: false, error: '这个版本没有可下载的压缩包' };
+  if (!forgeRoot) return { ok: false, error: '找不到程序目录' };
+
+  updateAbort = [];
+  let zipFile = null;
+  try {
+    fs.mkdirSync(UPDATE_ROOT, { recursive: true });
+    const dir = path.join(UPDATE_ROOT, version);
+    fs.rmSync(dir, { recursive: true, force: true });
+    fs.mkdirSync(dir, { recursive: true });
+    zipFile = path.join(dir, (info.zipName || 'update.zip'));
+
+    send('download', 0);
+    if (/^https?:/i.test(zipUrl)) {
+      await httpsDownload(zipUrl, zipFile, (got, total) => {
+        const pct = total > 0 ? Math.min(70, Math.round((got / total) * 70)) : 5;
+        send('download', pct, { got, total });
+      });
+    } else {
+      // 本地 zip（自测用）：直接复制
+      fs.copyFileSync(zipUrl.replace(/^file:\/\//i, ''), zipFile);
+      send('download', 70, { got: 1, total: 1 });
+    }
+
+    send('verify', 72);
+    if (expectSha) {
+      const actual = sha256File(zipFile);
+      if (actual !== expectSha.toUpperCase()) {
+        return { ok: false, error: 'SHA256 校验失败（下载不完整？）' };
+      }
+    }
+
+    send('extract', 78);
+    const outDir = path.join(dir, 'files');
+    fs.rmSync(outDir, { recursive: true, force: true });
+    const code = await runPowerShell(
+      "Expand-Archive -LiteralPath '" + zipFile.replace(/'/g, "''") + "' -DestinationPath '" +
+        outDir.replace(/'/g, "''") + "' -Force"
+    );
+    if (code !== 0) return { ok: false, error: '解压失败（exit ' + code + '）' };
+
+    // zip 里是一层 CloudClientForge\ 目录
+    let srcRoot = path.join(outDir, 'CloudClientForge');
+    if (!fs.existsSync(srcRoot)) {
+      const subs = fs.readdirSync(outDir, { withFileTypes: true }).filter((d) => d.isDirectory());
+      srcRoot = subs.length === 1 ? path.join(outDir, subs[0].name) : outDir;
+    }
+
+    send('apply', 88);
+    const rc = await runPowerShell(
+      "robocopy '" + srcRoot.replace(/'/g, "''") + "' '" + forgeRoot.replace(/'/g, "''") +
+        "' /E /IS /IT /NFL /NDL /NJH /NJS /R:2 /W:1"
+    );
+    if (rc >= 8) return { ok: false, error: '覆盖文件失败（robocopy exit ' + rc + '）' };
+
+    const exePath = path.join(forgeRoot, 'CloudClientForge.exe');
+    const srcExe = path.join(srcRoot, 'CloudClientForge.exe');
+
+    // exe 被占用（比如直接跑的就是它）时，交给一个延时脚本在退出后替换
+    let exeOk = false;
+    try {
+      exeOk = fs.existsSync(srcExe) && fs.existsSync(exePath) &&
+        fs.statSync(srcExe).size === fs.statSync(exePath).size;
+    } catch (_) {}
+
+    send('done', 100);
+
+    if (!exeOk && fs.existsSync(srcExe)) {
+      const cmd = path.join(process.env.TEMP || UPDATE_ROOT, 'ccf-update-' + version + '.cmd');
+      const lines = [
+        '@echo off',
+        'timeout /t 2 /nobreak >nul',
+        'copy /y "' + srcExe + '" "' + exePath + '" >nul 2>&1',
+        'start "" "' + exePath + '"',
+        'del "%~f0"',
+      ];
+      try {
+        fs.writeFileSync(cmd, lines.join('\r\n'), 'ascii');
+        spawn('cmd.exe', ['/c', cmd], { detached: true, stdio: 'ignore', windowsHide: true }).unref();
+      } catch (_) {}
+      setTimeout(() => { app.isQuitting = true; app.quit(); }, 300);
+      return { ok: true, version, restartViaScript: true };
+    }
+
+    setTimeout(() => {
+      try {
+        if (fs.existsSync(exePath)) {
+          const cp = spawn(exePath, [], { detached: true, stdio: 'ignore', cwd: forgeRoot });
+          cp.unref();
+        }
+      } catch (_) {}
+      app.isQuitting = true;
+      app.quit();
+    }, 600);
+
+    return { ok: true, version };
+  } catch (err) {
+    return { ok: false, error: (err && err.message) || String(err) };
+  } finally {
+    updateAbort = null;
+  }
+});
 ipcMain.handle('gui:check-update', async () => {
   const current = APP_VERSION;
   const url = 'https://api.github.com/repos/erhuobuer233/CloudClientForge/releases/latest';
@@ -603,7 +779,21 @@ ipcMain.handle('gui:check-update', async () => {
 
   if (!data || !data.tag_name) return { ok: false, current, error: '连不上 GitHub' };
   const latest = String(data.tag_name).replace(/^v/i, '');
-  return { ok: true, current, latest, newer: cmpVersion(latest, current) > 0, url: data.html_url };
+  const assets = Array.isArray(data.assets) ? data.assets : [];
+  const zip = assets.find((a) => /win-x64\.zip$/i.test(a.name || '')) || null;
+  const body = String(data.body || '');
+  const shaMatch = body.match(/SHA256[^0-9A-F]*([0-9A-F]{64})/i);
+  return {
+    ok: true,
+    current,
+    latest,
+    newer: cmpVersion(latest, current) > 0,
+    url: data.html_url,
+    zipUrl: zip ? zip.browser_download_url : null,
+    zipName: zip ? zip.name : null,
+    zipSize: zip ? zip.size : 0,
+    sha256: shaMatch ? shaMatch[1].toUpperCase() : null,
+  };
 });
 
 ipcMain.handle('gui:open-external', (_e, u) => {
