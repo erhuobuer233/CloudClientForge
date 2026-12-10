@@ -24,3 +24,6 @@ desktop.ini
 # 编辑器
 .vscode/
 .idea/
+
+# 本地发布包存档（zip 超过 GitHub 单文件 100MB 限制）
+Release/*.zip
