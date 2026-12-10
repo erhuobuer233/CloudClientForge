@@ -393,16 +393,68 @@ function startForge(opts, event) {
 const clientCache = new Map();     // exePath -> 上一次扫描到的 item
 const updatingPaths = new Set();   // 正在排队 / 更新中的 exePath
 
+// 更新锁：放在客户端目录旁边（Cloudgame\<host>.ccf-updating），
+// 即使程序被关掉再打开，也知道某个客户端正在更新，可以照样显示占位卡片。
+const UPDATE_LOCK_EXT = '.ccf-updating';
+// 锁只是用来「跨进程知道有人在更新」，正常 30~60 秒；超过这个时间就当它已经死了
+const UPDATE_LOCK_TTL = 8 * 60 * 1000;
+
+function updateLockFile(dir) {
+  return dir + UPDATE_LOCK_EXT;
+}
+
+/** 读取 Cloudgame\*.ccf-updating；顺手清掉已经完成或超时的锁 */
+function collectUpdateLocks(root) {
+  const active = new Map(); // dir -> meta
+  let files = [];
+  try {
+    files = fs.readdirSync(root);
+  } catch (_) {
+    return active;
+  }
+  for (const f of files) {
+    if (!f.endsWith(UPDATE_LOCK_EXT)) continue;
+    const host = f.slice(0, -UPDATE_LOCK_EXT.length);
+    const dir = path.join(root, host);
+    const file = path.join(root, f);
+    let meta = {};
+    try {
+      meta = JSON.parse(fs.readFileSync(file, 'utf8'));
+    } catch (_) {}
+    const startedAt = Number(meta.startedAt) || 0;
+    let finished = false;
+    try {
+      // 新 exe 的时间戳晚于「开始更新」→ 这次更新已经把文件换好了
+      if (meta.exePath && fs.existsSync(meta.exePath)) {
+        if (fs.statSync(meta.exePath).mtimeMs > startedAt) finished = true;
+      }
+    } catch (_) {}
+    if (finished || !startedAt || Date.now() - startedAt > UPDATE_LOCK_TTL) {
+      try {
+        fs.rmSync(file, { force: true });
+      } catch (_) {}
+      continue;
+    }
+    active.set(dir, { ...meta, host, dir, file });
+  }
+  return active;
+}
+
 /** 扫描 <forgeRoot>\Cloudgame\<host>\*.exe，返回可启动的客户端列表 */
 function listClients() {
   if (!forgeRoot) return [];
   const root = path.join(forgeRoot, 'Cloudgame');
   let hosts = [];
   try {
-    hosts = fs.readdirSync(root, { withFileTypes: true }).filter((d) => d.isDirectory());
+    // .ccf-new-* / .ccf-old-* 是 forge 的临时目录，别当成客户端
+    hosts = fs
+      .readdirSync(root, { withFileTypes: true })
+      .filter((d) => d.isDirectory() && !d.name.startsWith('.ccf-'));
   } catch (_) {
     return [];
   }
+
+  const locks = collectUpdateLocks(root);
 
   const items = [];
   for (const h of hosts) {
@@ -470,12 +522,40 @@ function listClients() {
     }
   }
 
-  // 目录此刻可能正被删掉重建：用缓存补一条，标记 updating 让界面保持原样
+  // 正在更新的客户端：即使目录已被删掉，也用缓存 / 锁的信息补一条，界面保持原样
+  const updatingDirs = new Set(locks.keys());
+  for (const p of updatingPaths) updatingDirs.add(path.dirname(p));
+
+  for (const it of items) {
+    if (updatingPaths.has(it.exePath) || updatingDirs.has(it.dir)) it.updating = true;
+  }
+
   for (const p of updatingPaths) {
     if (!items.some((it) => it.exePath === p)) {
       const cached = clientCache.get(p);
       if (cached) items.push({ ...cached, updating: true });
     }
+  }
+
+  // 程序重启后（updatingPaths 已清空）靠磁盘上的锁补占位卡片
+  for (const [dir, meta] of locks) {
+    if (items.some((it) => it.dir === dir)) continue;
+    const name = meta.name || path.basename(dir);
+    items.push({
+      host: meta.host || path.basename(dir),
+      name,
+      exePath: meta.exePath || path.join(dir, name + '.exe'),
+      dir,
+      size: 0,
+      mtime: Date.now(),
+      icon: null,
+      clientVersion: meta.clientVersion || null,
+      url: meta.url || null,
+      outdated: true,
+      canUpdate: !!meta.url,
+      updating: true,
+      placeholder: true,
+    });
   }
 
   items.sort((a, b) => b.mtime - a.mtime);
@@ -1088,6 +1168,9 @@ function pumpUpdateQueue() {
     } finally {
       updateRunner = null;
       updatingPaths.delete(job.exePath);
+      try {
+        fs.rmSync(updateLockFile(job.dir), { force: true });
+      } catch (_) {}
       if (job.notify) job.notify(job.exePath, 100, 'finished', '');
       pumpUpdateQueue();
     }
@@ -1105,6 +1188,13 @@ ipcMain.handle('gui:client-update', async (e, exePath) => {
   }
   const dir = path.dirname(p);
   if (updatingPaths.has(p)) return { ok: false, queued: true, error: '正在更新中' };
+  // 磁盘上的更新锁：程序重启后也能知道它正在更新，避免重复排队
+  const lockFile = updateLockFile(dir);
+  try {
+    if (Date.now() - fs.statSync(lockFile).mtimeMs < UPDATE_LOCK_TTL) {
+      return { ok: false, queued: true, error: '正在更新中' };
+    }
+  } catch (_) {}
 
   let url = null;
   try {
@@ -1128,6 +1218,19 @@ ipcMain.handle('gui:client-update', async (e, exePath) => {
 
   updateQueue.push({ id, exePath: p, dir, url, forge, notify, resolve: () => {} });
   updatingPaths.add(p);
+  try {
+    fs.writeFileSync(
+      updateLockFile(dir),
+      JSON.stringify({
+        name: path.basename(p, path.extname(p)),
+        host: path.basename(dir),
+        exePath: p,
+        url,
+        startedAt: Date.now(),
+      }),
+      'utf8'
+    );
+  } catch (_) {}
   pumpUpdateQueue();
   return { ok: true, queued: true, position };
 });

@@ -379,11 +379,25 @@ if ($targetNorm.StartsWith($forgeNorm + '\') -and -not ($targetNorm -eq $cloudga
     Warn "输出目录在生成器目录里面（不在 Cloudgame\ 下）：$target"
 }
 
-if ((Test-Path $target) -and (@(Get-ChildItem $target -Force).Count -gt 0)) {
-    if (-not $Force) { Fail "输出目录已存在且不为空：$target`n换个 -Out，或加 -Force 覆盖。" }
-    Write-Host "   [!] 覆盖已有目录：$target" -ForegroundColor Yellow
-    Remove-Item $target -Recurse -Force
+$finalTarget = $target
+$staging = $null
+if ((Test-Path $finalTarget) -and (@(Get-ChildItem $finalTarget -Force).Count -gt 0)) {
+    if (-not $Force) { Fail "输出目录已存在且不为空：$finalTarget`n换个 -Out，或加 -Force 覆盖。" }
+    # 不直接删旧目录：先在同级生成到临时目录，成功后再整体替换。
+    # 这样更新过程中原来的客户端一直可用（启动器里也不会「消失一段时间」），
+    # 中途失败也只是留下临时目录，旧客户端不受影响。
+    $parentDir = Split-Path $finalTarget -Parent
+    $leafName = Split-Path $finalTarget -Leaf
+    # 清理上次异常退出留下的临时 / 备份目录
+    Get-ChildItem $parentDir -Directory -Force -ErrorAction SilentlyContinue |
+        Where-Object { $_.Name -like ('.ccf-new-' + $leafName + '-*') -or $_.Name -like ('.ccf-old-' + $leafName + '-*') } |
+        ForEach-Object { Remove-Item $_.FullName -Recurse -Force -ErrorAction SilentlyContinue }
+    $staging = Join-Path $parentDir ('.ccf-new-' + $leafName + '-' + [guid]::NewGuid().ToString('N').Substring(0, 6))
+    $target = $staging
+    Write-Host '   [i] 覆盖更新：先写到临时目录，完成后一次性替换（期间旧客户端可用）' -ForegroundColor DarkGray
 }
+# 日志里始终显示最终的输出目录（覆盖更新时真正的写入位置是临时目录）
+$shownTarget = if ($staging) { $finalTarget } else { $target }
 
 # ------------------------------------------------------------------ 3. 生成工程
 
@@ -635,7 +649,7 @@ if ($SkipBuild) {
     & powershell.exe -NoProfile -ExecutionPolicy Bypass -File (Join-Path $toolsDir 'build-client.ps1')
     if ($LASTEXITCODE -ne 0 -or -not (Test-Path $exePath)) { Fail '打包失败，请看上面的输出' }
     Copy-Item $exePath (Join-Path $distDir "$product.exe") -Force
-    Info ("exe: $exePath  ({0} MB)" -f [math]::Round((Get-Item $exePath).Length / 1MB, 1))
+    Info ("exe: $(Join-Path $shownTarget "$product.exe")  ({0} MB)" -f [math]::Round((Get-Item $exePath).Length / 1MB, 1))
 }
 
 # ------------------------------------------------------------------ 6. 分发 zip
@@ -648,16 +662,49 @@ if (-not $SkipBuild -and -not $SkipZip) {
     if (Test-Path $zip) { Remove-Item $zip -Force }
     [System.IO.Compression.ZipFile]::CreateFromDirectory(
         $distDir, $zip, [System.IO.Compression.CompressionLevel]::NoCompression, $false)
-    Info ("zip: $zip  ({0} MB)" -f [math]::Round((Get-Item $zip).Length / 1MB, 1))
-}
-
-if ($Shortcuts -and (Test-Path $exePath)) {
-    & powershell.exe -NoProfile -ExecutionPolicy Bypass -File (Join-Path $toolsDir 'create-shortcuts.ps1')
+    Info ("zip: $(Join-Path $shownTarget "$product.zip")  ({0} MB)" -f [math]::Round((Get-Item $zip).Length / 1MB, 1))
 }
 
 # 清理中间产物（release 320MB、payload 139MB），保留可重建
 Remove-Item (Join-Path $target 'release') -Recurse -Force -ErrorAction SilentlyContinue
 Remove-Item (Join-Path $target '_build\payload.zip') -Force -ErrorAction SilentlyContinue
+
+# ---------------------------------------------------------------- 覆盖更新：整体替换
+if ($staging) {
+    # 生成物里有两处写死了「临时目录」的绝对路径，替换前先改回最终目录
+    foreach ($rel in @('tools\build-client.ps1', 'tools\create-shortcuts.ps1')) {
+        $fp = Join-Path $staging $rel
+        if (Test-Path $fp) {
+            $txt = [System.IO.File]::ReadAllText($fp, [System.Text.Encoding]::UTF8)
+            $txt = $txt.Replace($staging, $finalTarget)
+            [System.IO.File]::WriteAllText($fp, $txt, (New-Object System.Text.UTF8Encoding($true)))
+        }
+    }
+
+    $parentDir = Split-Path $finalTarget -Parent
+    $leafName = Split-Path $finalTarget -Leaf
+    $backup = Join-Path $parentDir ('.ccf-old-' + $leafName + '-' + [guid]::NewGuid().ToString('N').Substring(0, 6))
+    $hadOld = Test-Path $finalTarget
+    try {
+        if ($hadOld) { Rename-Item -LiteralPath $finalTarget -NewName (Split-Path $backup -Leaf) -Force }
+        Rename-Item -LiteralPath $staging -NewName $leafName -Force
+    } catch {
+        if ($hadOld -and -not (Test-Path $finalTarget) -and (Test-Path $backup)) {
+            try { Rename-Item -LiteralPath $backup -NewName $leafName -Force } catch { }
+        }
+        Fail ("替换输出目录失败：$($_.Exception.Message)`n旧目录保留在：$finalTarget")
+    }
+
+    $target = $finalTarget
+    $toolsDir = Join-Path $finalTarget 'tools'
+    $exePath = Join-Path $finalTarget "$product.exe"
+    if ($hadOld) { Remove-Item -LiteralPath $backup -Recurse -Force -ErrorAction SilentlyContinue }
+    Info '已替换为新生成的客户端'
+}
+
+if ($Shortcuts -and (Test-Path $exePath)) {
+    & powershell.exe -NoProfile -ExecutionPolicy Bypass -File (Join-Path $toolsDir 'create-shortcuts.ps1')
+}
 
 Write-Host ''
 Write-Host "== 完成" -ForegroundColor Green

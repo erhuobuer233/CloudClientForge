@@ -279,18 +279,62 @@
       }
     }
 
+    /** 只刷新一行：更新完成后立刻把这一行的版本号 / 按钮换成新的，不用等整条队列 */
+    async function refreshRow(exePath) {
+      let list = [];
+      try {
+        list = (await window.forgeGui.listClients()) || [];
+      } catch (_) {
+        return false;
+      }
+      const item = list.find((it) => it.exePath === exePath);
+      const rec = rowByPath.get(exePath);
+      if (!item || !rec) return false;
+      // 主进程可能还没清掉 updating 标记，先当作「还没好」
+      if (item.updating) return false;
+      const fresh = buildRow(item);
+      const oldRow = rec.row;
+      if (oldRow && oldRow.parentNode) oldRow.parentNode.replaceChild(fresh, oldRow);
+      return true;
+    }
+
     function onProgress(p) {
       const entry = updatingRows.get(p.exePath);
       if (!entry) return;
       entry.percent = Math.max(entry.percent, p.percent || 0);
       if (entry.fill) entry.fill.style.width = entry.percent + '%';
       if (entry.btn && entry.percent < 100) entry.btn.textContent = '更新 ' + entry.percent + '%';
-      if (p.stage === 'done' || p.stage === 'fail') {
-        setTimeout(() => detachProgress(p.exePath), 600);
-        // 这个客户端更新完了就立刻刷新，让它马上能用（其它还在更新的行会由
-        // syncRowProgress 重新接上进度条）
-        if (p.stage === 'done') setTimeout(() => refresh(), 700);
+      if (p.stage !== 'done' && p.stage !== 'fail') return;
+
+      if (p.stage === 'fail') {
+        setTimeout(() => {
+          detachProgress(p.exePath);
+          toast('更新失败，可以点「更新」重试', 'error');
+        }, 600);
+        return;
       }
+
+      // 成功：只替换这一行；其它还在更新的行不受影响
+      const settle = (delay, isLastTry) =>
+        setTimeout(() => {
+          if (!updatingRows.has(p.exePath)) return;
+          refreshRow(p.exePath)
+            .then((ok) => {
+              if (!updatingRows.has(p.exePath)) return;
+              if (ok) {
+                const e = updatingRows.get(p.exePath);
+                if (e && e.guard) clearTimeout(e.guard);
+                updatingRows.delete(p.exePath);
+              } else if (isLastTry) {
+                detachProgress(p.exePath);
+                refresh();
+              }
+            })
+            .catch(() => {});
+        }, delay);
+      // 主进程清标记 / 写新文件有先后，给两次机会
+      settle(700, false);
+      settle(1800, true);
     }
 
     if (window.forgeGui.onClientUpdateProgress) {
