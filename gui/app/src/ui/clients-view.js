@@ -207,6 +207,9 @@
 
     // 更新：支持排队 + 行内进度条
     const updatingRows = new Map();   // exePath -> { btn, oldText, bar, fill, percent, guard, launch }
+    // 跨进程更新监视：更新也可能由「关掉程序前启动的那个进程」继续跑
+    let lastSig = '';
+    let watching = false;
 
     function attachProgress(item, btn, oldText) {
       let bar = null;
@@ -254,6 +257,11 @@
         const rec = rowByPath.get(exePath);
         if (!rec) continue;
         const row = rec.row;
+        const item = rec.item || {};
+        // 锁文件里的进度可能比内存里的更新（程序重启后重新接上）
+        if (Number.isFinite(Number(item.updatingPercent))) {
+          entry.percent = Math.max(entry.percent || 0, Number(item.updatingPercent));
+        }
         const btn = row.querySelector('.mini-btn.update');
         if (btn) {
           entry.btn = btn;
@@ -265,16 +273,17 @@
           entry.launch = launch;
           launch.disabled = true;
         }
-        if (!entry.bar || !entry.bar.isConnected) {
-          const bar = document.createElement('div');
+        let bar = row.querySelector('.client-progress');
+        if (!bar) {
+          bar = document.createElement('div');
           bar.className = 'client-progress';
           const fill = document.createElement('div');
           fill.className = 'client-progress-fill';
           bar.appendChild(fill);
           row.appendChild(bar);
-          entry.bar = bar;
-          entry.fill = fill;
         }
+        entry.bar = bar;
+        entry.fill = bar.querySelector('.client-progress-fill');
         if (entry.fill) entry.fill.style.width = entry.percent + '%';
       }
     }
@@ -340,6 +349,54 @@
     if (window.forgeGui.onClientUpdateProgress) {
       window.forgeGui.onClientUpdateProgress(onProgress);
     }
+
+    // ---- 跨进程更新监视 -------------------------------------------------
+    // 关掉窗口（甚至整个程序）后，更新可能还在由原来的进程继续跑。
+    // 新实例没有进度事件，所以定期扫一次：锁/版本变了就刷新，进度原地更新。
+    function itemsSignature(list) {
+      return list
+        .map((it) => [it.exePath, it.clientVersion || '', it.updating ? 1 : 0].join('|'))
+        .join(';');
+    }
+
+    function applyPercents(list) {
+      for (const it of list) {
+        const rec = rowByPath.get(it.exePath);
+        if (!rec) continue;
+        const pct = Number(it.updatingPercent) || 0;
+        const fill = rec.row.querySelector('.client-progress-fill');
+        if (fill && it.updating) fill.style.width = pct + '%';
+        const entry = updatingRows.get(it.exePath);
+        if (entry) {
+          entry.percent = Math.max(entry.percent || 0, pct);
+          if (entry.btn) entry.btn.textContent = '更新 ' + entry.percent + '%';
+        }
+      }
+    }
+
+    async function pollOnce() {
+      if (refreshing) return;
+      if (!watching && !updatingRows.size) return;
+      let list = [];
+      try {
+        list = (await window.forgeGui.listClients()) || [];
+      } catch (_) {
+        return;
+      }
+      watching = list.some((it) => it.updating);
+      const sig = itemsSignature(list);
+      if (sig !== lastSig) {
+        // 更新开始 / 结束 / 版本变了：重画列表（完成后按钮和版本号随之更新）
+        lastSig = sig;
+        refresh();
+        return;
+      }
+      applyPercents(list);
+    }
+
+    setInterval(() => {
+      pollOnce().catch(() => {});
+    }, 2000);
 
     async function doUpdate(item, btn) {
       const oldText = btn.textContent;
@@ -444,11 +501,11 @@
           e.stopPropagation();
           doUpdate(item, btnUpdate);
         });
-        // 主进程把「正在更新」的客户端补回列表时（比如关掉窗口又打开），
-        // 直接显示成更新中的样子
+        // 主进程把「正在更新」的客户端补回列表时（比如关掉窗口又打开、甚至重启程序），
+        // 直接显示成更新中的样子（进度来自磁盘上的锁）
         if (item.updating) {
           btnUpdate.disabled = true;
-          btnUpdate.textContent = '更新中…';
+          btnUpdate.textContent = '更新 ' + (Number(item.updatingPercent) || 0) + '%';
         }
       }
 
@@ -497,6 +554,16 @@
       row.appendChild(icon);
       row.appendChild(meta);
       row.appendChild(actions);
+      // 更新中的卡片自带进度条（重启程序后也能看到，不依赖内存里的进度事件）
+      if (item.updating) {
+        const bar = document.createElement('div');
+        bar.className = 'client-progress';
+        const fill = document.createElement('div');
+        fill.className = 'client-progress-fill';
+        fill.style.width = (Number(item.updatingPercent) || 0) + '%';
+        bar.appendChild(fill);
+        row.appendChild(bar);
+      }
       row.addEventListener('dblclick', () => doLaunch(item));
       rowByPath.set(item.exePath, { row, item });
       return row;
@@ -508,6 +575,8 @@
       try {
         closeMenu();
         const list = (await window.forgeGui.listClients()) || [];
+        lastSig = itemsSignature(list);
+        watching = list.some((it) => it.updating);
         if (countEl) countEl.textContent = String(list.length);
         listEl.innerHTML = '';
         rowByPath.clear();

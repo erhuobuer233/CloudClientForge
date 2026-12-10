@@ -396,14 +396,26 @@ const updatingPaths = new Set();   // 正在排队 / 更新中的 exePath
 // 更新锁：放在客户端目录旁边（Cloudgame\<host>.ccf-updating），
 // 即使程序被关掉再打开，也知道某个客户端正在更新，可以照样显示占位卡片。
 const UPDATE_LOCK_EXT = '.ccf-updating';
-// 锁只是用来「跨进程知道有人在更新」，正常 30~60 秒；超过这个时间就当它已经死了
-const UPDATE_LOCK_TTL = 8 * 60 * 1000;
+// 正常更新 30~120 秒；超过这个时间、而且进程也不在了，就当它已经结束
+const UPDATE_LOCK_TTL = 5 * 60 * 1000;
 
 function updateLockFile(dir) {
   return dir + UPDATE_LOCK_EXT;
 }
 
-/** 读取 Cloudgame\*.ccf-updating；顺手清掉已经完成或超时的锁 */
+/** pid 还活着吗（pid 可能被复用，所以还要配合超时判断） */
+function isPidAlive(pid) {
+  const n = Number(pid);
+  if (!n || n <= 0) return true; // 记录里没有 pid 时只能靠超时
+  try {
+    process.kill(n, 0);
+    return true;
+  } catch (err) {
+    return !!(err && err.code === 'EPERM');
+  }
+}
+
+/** 读取 Cloudgame\*.ccf-updating；顺手清掉已经完成 / 进程已退出 / 超时的锁 */
 function collectUpdateLocks(root) {
   const active = new Map(); // dir -> meta
   let files = [];
@@ -429,7 +441,8 @@ function collectUpdateLocks(root) {
         if (fs.statSync(meta.exePath).mtimeMs > startedAt) finished = true;
       }
     } catch (_) {}
-    if (finished || !startedAt || Date.now() - startedAt > UPDATE_LOCK_TTL) {
+    const dead = !isPidAlive(meta.pid);
+    if (finished || dead || !startedAt || Date.now() - startedAt > UPDATE_LOCK_TTL) {
       try {
         fs.rmSync(file, { force: true });
       } catch (_) {}
@@ -527,13 +540,17 @@ function listClients() {
   for (const p of updatingPaths) updatingDirs.add(path.dirname(p));
 
   for (const it of items) {
-    if (updatingPaths.has(it.exePath) || updatingDirs.has(it.dir)) it.updating = true;
+    const lock = locks.get(it.dir);
+    if (updatingPaths.has(it.exePath) || updatingDirs.has(it.dir) || lock) {
+      it.updating = true;
+      it.updatingPercent = lock ? Number(lock.percent) || 0 : 0;
+    }
   }
 
   for (const p of updatingPaths) {
     if (!items.some((it) => it.exePath === p)) {
       const cached = clientCache.get(p);
-      if (cached) items.push({ ...cached, updating: true });
+      if (cached) items.push({ ...cached, updating: true, updatingPercent: 0 });
     }
   }
 
@@ -547,13 +564,14 @@ function listClients() {
       exePath: meta.exePath || path.join(dir, name + '.exe'),
       dir,
       size: 0,
-      mtime: Date.now(),
+      mtime: Number(meta.startedAt) || 0,
       icon: null,
       clientVersion: meta.clientVersion || null,
       url: meta.url || null,
       outdated: true,
       canUpdate: !!meta.url,
       updating: true,
+      updatingPercent: Number(meta.percent) || 0,
       placeholder: true,
     });
   }
@@ -1129,20 +1147,42 @@ async function runClientUpdate(job) {
   const { exePath, dir, url, forge, notify } = job;
   const forgeArgs = ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', forge, '-Url', url, '-Out', dir, '-Force'];
   let percent = 2;
+  const lockFile = updateLockFile(dir);
+  let lastLockWrite = 0;
+
+  /**
+   * 把 pid / 进度写进锁文件：关掉程序再打开时，新实例也能看到真实进度；
+   * 进程不在了也能据此判断这次更新已经结束（见 collectUpdateLocks）。
+   */
+  const patchLock = (extra, force) => {
+    const now = Date.now();
+    if (!force && now - lastLockWrite < 1200) return;
+    lastLockWrite = now;
+    try {
+      let meta = {};
+      try {
+        meta = JSON.parse(fs.readFileSync(lockFile, 'utf8'));
+      } catch (_) {}
+      fs.writeFileSync(lockFile, JSON.stringify({ ...meta, ...extra, updatedAt: now }), 'utf8');
+    } catch (_) {}
+  };
+
   notify(exePath, percent, 'start', '开始更新：' + path.basename(dir));
   const code = await new Promise((resolve) => {
     const cp = spawn('powershell.exe', forgeArgs, {
       windowsHide: true,
       env: { ...process.env, ELECTRON_RUN_AS_NODE: '' },
     });
+    patchLock({ pid: cp.pid, percent, startedAt: Date.now() }, true);
     const pipe = (stream) => {
       stream.on('data', (buf) => {
         const text = buf.toString('utf8');
-        // 从 "[3/6] 打包" 这类日志里推算进度
-        const m = text.match(/\[(\d)\s*\/\s*6\]/);
+        // forge.ps1 的阶段日志是 "== 3/6 打包" 这种格式
+        const m = text.match(/==\s*(\d)\s*\/\s*6/) || text.match(/\[(\d)\s*\/\s*6\]/);
         if (m) {
           const step = Number(m[1]);
           percent = Math.max(percent, Math.min(96, Math.round(((step - 1) / 6) * 100) + 4));
+          patchLock({ percent }, false);
         }
         notify(exePath, percent, 'running', text);
       });
@@ -1192,7 +1232,13 @@ ipcMain.handle('gui:client-update', async (e, exePath) => {
   const lockFile = updateLockFile(dir);
   try {
     if (Date.now() - fs.statSync(lockFile).mtimeMs < UPDATE_LOCK_TTL) {
-      return { ok: false, queued: true, error: '正在更新中' };
+      let meta = {};
+      try {
+        meta = JSON.parse(fs.readFileSync(lockFile, 'utf8'));
+      } catch (_) {}
+      if (isPidAlive(meta.pid)) return { ok: false, queued: true, error: '正在更新中' };
+      // 进程已经没了：这是上次残留的锁，直接清掉继续
+      fs.rmSync(lockFile, { force: true });
     }
   } catch (_) {}
 
@@ -1227,6 +1273,7 @@ ipcMain.handle('gui:client-update', async (e, exePath) => {
         exePath: p,
         url,
         startedAt: Date.now(),
+        percent: 0,
       }),
       'utf8'
     );
