@@ -27,6 +27,7 @@ contextBridge.exposeInMainWorld('forgeGui', {
   claimRun: (paths) => ipcRenderer.invoke('gui:claim-run', paths),
   onClaimProgress: (cb) => ipcRenderer.on('gui:claim-progress', (_e, payload) => cb(payload)),
   updateRun: (info) => ipcRenderer.invoke('gui:update-run', info),
+  cancelUpdate: () => ipcRenderer.invoke('gui:update-cancel'),
   onUpdateProgress: (cb) => ipcRenderer.on('gui:update-progress', (_e, payload) => cb(payload)),
   listCaches: () => ipcRenderer.invoke('gui:list-caches'),
   deleteCaches: (paths) => ipcRenderer.invoke('gui:delete-caches', paths),

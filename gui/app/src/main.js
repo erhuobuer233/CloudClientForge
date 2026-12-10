@@ -17,6 +17,7 @@ const {
   Tray,
   nativeImage,
   session,
+  net,
 } = require('electron');
 const path = require('node:path');
 const fs = require('node:fs');
@@ -560,6 +561,140 @@ ipcMain.handle('gui:check-node', async () => {
 
 const UPDATE_ROOT = path.join(app.getPath('userData'), 'update');
 let updateAbort = null;
+let updateCanceled = false;
+let updateWorkDir = null;
+
+/** 中止所有在途下载请求（「取消下载」用） */
+function killActiveDownloads() {
+  const list = updateAbort;
+  if (!list) return 0;
+  let n = 0;
+  for (const req of list.slice()) {
+    try {
+      if (typeof req.abort === 'function') req.abort();
+      if (typeof req.destroy === 'function') req.destroy();
+      n += 1;
+    } catch (_) {
+      /* 忽略 */
+    }
+  }
+  return n;
+}
+
+/**
+ * 用 Electron 的 net 模块下载：它走 Chromium 的网络栈，会**跟随系统代理 / PAC**。
+ * 之前的 node https.get 完全不看系统代理，所以「开不开代理下载速度一样」。
+ */
+function netDownload(url, destFile, onProgress) {
+  return new Promise((resolve, reject) => {
+    let req;
+    try {
+      req = net.request({ url, redirect: 'follow' });
+    } catch (err) {
+      return reject(err);
+    }
+    req.setHeader('User-Agent', 'CloudClientForge');
+    req.setHeader('Accept', '*/*');
+    if (updateAbort) updateAbort.push(req);
+
+    let settled = false;
+    let connectTimer = null;
+    let stallTimer = null;
+    const clearTimers = () => {
+      if (connectTimer) {
+        clearTimeout(connectTimer);
+        connectTimer = null;
+      }
+      if (stallTimer) {
+        clearInterval(stallTimer);
+        stallTimer = null;
+      }
+    };
+    const finish = (err, value) => {
+      if (settled) return;
+      settled = true;
+      clearTimers();
+      if (err) reject(err);
+      else resolve(value);
+    };
+    const abortWith = (err) => {
+      finish(err);
+      try {
+        req.abort();
+      } catch (_) {}
+    };
+
+    // 连不上 / 长时间没有数据都要能自己退出，否则会一直卡在「下载中」
+    connectTimer = setTimeout(() => abortWith(new Error('连接超时')), 30000);
+
+    req.on('response', (res) => {
+      if (connectTimer) {
+        clearTimeout(connectTimer);
+        connectTimer = null;
+      }
+      const code = res.statusCode || 0;
+      if (code !== 200) {
+        try {
+          res.resume();
+        } catch (_) {}
+        return finish(new Error('下载失败 HTTP ' + code));
+      }
+      const rawTotal = res.headers['content-length'];
+      const total = Number(Array.isArray(rawTotal) ? rawTotal[0] : rawTotal || 0);
+      let got = 0;
+      let lastAt = Date.now();
+      stallTimer = setInterval(() => {
+        if (Date.now() - lastAt > 30000) abortWith(new Error('下载超时（长时间没有数据）'));
+      }, 5000);
+      const out = fs.createWriteStream(destFile);
+      res.on('data', (buf) => {
+        got += buf.length;
+        lastAt = Date.now();
+        if (onProgress) onProgress(got, total);
+      });
+      res.pipe(out);
+      out.on('finish', () => out.close(() => finish(null, { bytes: got, total })));
+      out.on('error', (err) => {
+        try {
+          out.destroy();
+        } catch (_) {}
+        finish(err);
+      });
+      res.on('error', (err) => {
+        try {
+          out.destroy();
+        } catch (_) {}
+        finish(err);
+      });
+      res.on('aborted', () => {
+        try {
+          out.destroy();
+        } catch (_) {}
+        finish(new Error('下载已取消'));
+      });
+    });
+
+    req.on('error', (err) => finish(err));
+    req.on('abort', () => finish(new Error('下载已取消')));
+    // Electron 的 net.request 不像 node https.get 那样自动发出，必须显式 end()，
+    // 否则请求永远不开始、也永远等不到 response。
+    req.end();
+  });
+}
+
+/** 优先走系统代理；代理不可用（只给浏览器配了代理）时退回直连。 */
+async function downloadTo(url, destFile, onProgress) {
+  try {
+    return await netDownload(url, destFile, onProgress);
+  } catch (err) {
+    if (updateCanceled) throw err;
+    console.warn('[update] 通过系统代理下载失败，改用直连重试：', err && err.message);
+    try {
+      fs.rmSync(destFile, { force: true });
+    } catch (_) {}
+    return await httpsDownload(url, destFile, onProgress);
+  }
+}
 
 function httpsDownload(url, destFile, onProgress) {
   return new Promise((resolve, reject) => {
@@ -634,17 +769,20 @@ ipcMain.handle('gui:update-run', async (e, info) => {
   if (!forgeRoot) return { ok: false, error: '找不到程序目录' };
 
   updateAbort = [];
+  updateCanceled = false;
+  updateWorkDir = null;
   let zipFile = null;
   try {
     fs.mkdirSync(UPDATE_ROOT, { recursive: true });
     const dir = path.join(UPDATE_ROOT, version);
+    updateWorkDir = dir;
     fs.rmSync(dir, { recursive: true, force: true });
     fs.mkdirSync(dir, { recursive: true });
     zipFile = path.join(dir, (info.zipName || 'update.zip'));
 
     send('download', 0);
     if (/^https?:/i.test(zipUrl)) {
-      await httpsDownload(zipUrl, zipFile, (got, total) => {
+      await downloadTo(zipUrl, zipFile, (got, total) => {
         const pct = total > 0 ? Math.min(70, Math.round((got / total) * 70)) : 5;
         send('download', pct, { got, total });
       });
@@ -653,6 +791,7 @@ ipcMain.handle('gui:update-run', async (e, info) => {
       fs.copyFileSync(zipUrl.replace(/^file:\/\//i, ''), zipFile);
       send('download', 70, { got: 1, total: 1 });
     }
+    if (updateCanceled) throw new Error('已取消更新');
 
     send('verify', 72);
     if (expectSha) {
@@ -670,6 +809,7 @@ ipcMain.handle('gui:update-run', async (e, info) => {
         outDir.replace(/'/g, "''") + "' -Force"
     );
     if (code !== 0) return { ok: false, error: '解压失败（exit ' + code + '）' };
+    if (updateCanceled) throw new Error('已取消更新');
 
     // zip 里是一层 CloudClientForge\ 目录
     let srcRoot = path.join(outDir, 'CloudClientForge');
@@ -727,10 +867,24 @@ ipcMain.handle('gui:update-run', async (e, info) => {
 
     return { ok: true, version };
   } catch (err) {
+    if (updateCanceled) {
+      try {
+        if (updateWorkDir) fs.rmSync(updateWorkDir, { recursive: true, force: true });
+      } catch (_) {}
+      return { ok: false, canceled: true, error: '已取消更新' };
+    }
     return { ok: false, error: (err && err.message) || String(err) };
   } finally {
     updateAbort = null;
+    updateCanceled = false;
+    updateWorkDir = null;
   }
+});
+
+ipcMain.handle('gui:update-cancel', () => {
+  if (!updateAbort) return { ok: false, active: 0 };
+  updateCanceled = true;
+  return { ok: true, active: killActiveDownloads() };
 });
 ipcMain.handle('gui:check-update', async () => {
   const current = APP_VERSION;

@@ -350,19 +350,51 @@
         <div class="dialog-title">正在更新到 v${latestInfo.latest}</div>
         <div class="dialog-body update-hint">下载中…</div>
         <div class="update-bar"><div class="update-bar-fill" style="width:0%"></div></div>
+        <div class="dialog-sub">下载会跟随系统代理；如果太慢，可以「打开发布页」手动下载 zip。</div>
         <div class="dialog-actions">
-          <button class="mini-btn" data-act="close" type="button">关闭</button>
+          <button class="mini-btn ghost" data-act="release" type="button" title="打开 GitHub Release 页面，可以手动下载 zip">打开发布页</button>
+          <button class="mini-btn" data-act="close" type="button">取消下载</button>
         </div>
       </div>`;
     const hint = overlay.querySelector('.update-hint');
     const fill = overlay.querySelector('.update-bar-fill');
-    overlay.querySelector('[data-act=close]').addEventListener('click', () => {
-      if (!updating) overlay.remove();
+    const closeBtn = overlay.querySelector('[data-act=close]');
+    const releaseBtn = overlay.querySelector('[data-act=release]');
+
+    let stage = 'download';
+    let cancelRequested = false;
+    let lastBytes = 0;
+    let lastSampleAt = Date.now();
+
+    const hideOverlay = () => {
+      overlay.classList.remove('show');
+      setTimeout(() => overlay.remove(), 160);
+    };
+
+    // 以前更新进行中点「关闭」完全没反应。现在随时能收起浮层；
+    // 下载阶段点「取消下载」还会真的中止请求，后面阶段只是把窗口收起来。
+    if (releaseBtn) {
+      releaseBtn.addEventListener('click', () => {
+        if (latestInfo && latestInfo.url) window.forgeGui.openExternal(latestInfo.url);
+      });
+    }
+    closeBtn.addEventListener('click', async () => {
+      if (stage === 'download') {
+        cancelRequested = true;
+        closeBtn.disabled = true;
+        closeBtn.textContent = '正在取消…';
+        try {
+          await window.forgeGui.cancelUpdate();
+        } catch (_) {}
+      }
+      hideOverlay();
     });
+
     document.getElementById('window').appendChild(overlay);
 
     const unsub = window.forgeGui.onUpdateProgress((p) => {
       if (!p) return;
+      if (p.stage) stage = p.stage;
       const stageText = {
         download: '下载中',
         verify: '校验 SHA256',
@@ -370,8 +402,20 @@
         apply: '覆盖文件',
         done: '完成，即将重启',
       }[p.stage] || p.stage;
+      if (stage !== 'download') {
+        closeBtn.disabled = false;
+        closeBtn.textContent = '关闭';
+      }
       if (p.stage === 'download' && p.total) {
-        hint.textContent = stageText + ' ' + fmtMB(p.got) + ' / ' + fmtMB(p.total);
+        const now = Date.now();
+        const dt = (now - lastSampleAt) / 1000;
+        let speedText = '';
+        if (dt >= 0.5 && p.got >= lastBytes) {
+          speedText = ' · ' + ((p.got - lastBytes) / dt / 1024 / 1024).toFixed(1) + ' MB/s';
+          lastBytes = p.got;
+          lastSampleAt = now;
+        }
+        hint.textContent = stageText + ' ' + fmtMB(p.got) + ' / ' + fmtMB(p.total) + speedText;
       } else {
         hint.textContent = stageText + (p.percent ? ' ' + p.percent + '%' : '…');
       }
@@ -380,6 +424,15 @@
 
     try {
       const res = await window.forgeGui.updateRun(latestInfo);
+      if (res && res.canceled) {
+        updating = false;
+        view.toast('已取消更新');
+        if (btnUpdateNow) {
+          btnUpdateNow.disabled = false;
+          btnUpdateNow.textContent = '立即更新';
+        }
+        return;
+      }
       if (!res || !res.ok) {
         hint.textContent = '更新失败：' + ((res && res.error) || '未知错误');
         fill.style.background = '#f87171';
