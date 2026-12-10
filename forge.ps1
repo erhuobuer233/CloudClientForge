@@ -400,7 +400,8 @@ $builtAt = (Get-Date).ToString('yyyy-MM-dd HH:mm')
 
 # main.js / preload.js
 $map = @{
-    '@@CLOUD_URL@@'       = (Esc-Js $uri.AbsoluteUri)
+        '@@CACHE_ROOT@@'      = $cacheRoot
+'@@CLOUD_URL@@'       = (Esc-Js $uri.AbsoluteUri)
     '@@PRODUCT@@'         = (Esc-Js $product)
     '@@DISPLAY_NAME@@'    = (Esc-Js $display)
     '@@OFFICIAL_SITE@@'   = (Esc-Js $officialSite)

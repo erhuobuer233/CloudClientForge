@@ -166,6 +166,10 @@
         });
         menu.appendChild(b);
       };
+      const claimOn = !!(opts.isClaimEnabled && opts.isClaimEnabled(item));
+      mk((claimOn ? '✓ ' : '') + '自动领取（打开页面即可）', () => {
+        if (opts.onToggleClaim) opts.onToggleClaim(item);
+      });
       mk('重命名', () => doRename(item));
       mk('更换图标', () => doIcon(item));
       mk('删除客户端', () => doDelete(item), true);
@@ -269,6 +273,14 @@
       meta.appendChild(name);
       meta.appendChild(sub);
 
+      if (opts.isClaimEnabled && opts.isClaimEnabled(item)) {
+        const claimBadge = document.createElement('span');
+        claimBadge.className = 'client-badge claim';
+        claimBadge.textContent = '自动领取';
+        claimBadge.title = '启动器里点「一键领取」时会打开这个页面（隐藏窗口）让站点自动领取，然后关闭';
+        meta.appendChild(claimBadge);
+      }
+
       if (item.outdated) {
         const badge = document.createElement('span');
         badge.className = 'client-badge' + (item.canUpdate ? ' updatable' : '');
@@ -354,11 +366,13 @@
         if (!list.length) {
           if (emptyEl) emptyEl.classList.remove('hidden');
           if (subEl) subEl.textContent = '从 Cloudgame\\ 扫到的成品，双击卡片或点「启动」直接运行';
+          if (opts.onRefreshed) opts.onRefreshed(list);
           return;
         }
         if (emptyEl) emptyEl.classList.add('hidden');
         if (subEl) subEl.textContent = `共 ${list.length} 个 · 双击卡片或点「启动」直接运行`;
         for (const item of list) listEl.appendChild(buildRow(item));
+        if (opts.onRefreshed) opts.onRefreshed(list);
       } finally {
         refreshing = false;
       }

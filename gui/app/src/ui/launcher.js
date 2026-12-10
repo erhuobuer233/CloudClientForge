@@ -18,6 +18,8 @@
   const verText = document.getElementById('verText');
   const updateText = document.getElementById('updateText');
   const btnCheckUpdate = document.getElementById('btnCheckUpdate');
+  const btnClaimAll = document.getElementById('btnClaimAll');
+  const btnCleanCache = document.getElementById('btnCleanCache');
 
   let theme = 'dark';
 
@@ -35,6 +37,13 @@
     listEl,
     emptyEl,
     subEl,
+    isClaimEnabled,
+    onToggleClaim: (item) => toggleClaim(item),
+    onRefreshed: (items) => {
+      if (!btnClaimAll) return;
+      const any = (items || []).some((it) => isClaimEnabled(it));
+      btnClaimAll.classList.toggle('hidden', !any);
+    },
   });
 
   if (btnRefresh) btnRefresh.addEventListener('click', () => view.refresh());
@@ -92,9 +101,152 @@
     });
   }
 
+  // ---------------- 自动领取（每个客户端一个开关，开启后点「一键领取」）
+  let savedSettings = {};
+
+  function claimsMap() {
+    const m = savedSettings && savedSettings.claims;
+    return m && typeof m === 'object' ? m : {};
+  }
+
+  function isClaimEnabled(item) {
+    return !!claimsMap()[item.host];
+  }
+
+  async function reloadSettings() {
+    try {
+      savedSettings = (await window.forgeGui.settings()) || {};
+    } catch (_) {
+      savedSettings = {};
+    }
+  }
+
+  async function toggleClaim(item) {
+    await reloadSettings();
+    const m = { ...claimsMap() };
+    if (m[item.host]) delete m[item.host];
+    else m[item.host] = true;
+    savedSettings.claims = m;
+    try {
+      await window.forgeGui.saveSettings(savedSettings);
+    } catch (_) {}
+    view.refresh();
+  }
+
+  let claiming = false;
+
+  async function claimAll() {
+    if (claiming) return;
+    await reloadSettings();
+    let clients = [];
+    try {
+      const res = await window.forgeGui.listClients();
+      clients = Array.isArray(res) ? res : (res && res.items) || [];
+    } catch (_) {}
+    const targets = clients.filter(isClaimEnabled);
+    if (!targets.length) return;
+
+    claiming = true;
+    if (btnClaimAll) {
+      btnClaimAll.disabled = true;
+      btnClaimAll.textContent = '领取中…';
+    }
+    let done = 0;
+    const unsub = window.forgeGui.onClaimProgress((p) => {
+      if (!p) return;
+      if (p.stage === 'done' || p.stage === 'fail') {
+        done += 1;
+        if (btnClaimAll) btnClaimAll.textContent = '领取中 ' + done + '/' + targets.length;
+      }
+    });
+    try {
+      const res = await window.forgeGui.claimRun(targets.map((c) => c.exePath));
+      const results = (res && res.results) || [];
+      const okCount = results.filter((r) => r.ok).length;
+      const failed = results.filter((r) => !r.ok);
+      if (failed.length) {
+        alert('领取完成：成功 ' + okCount + ' / ' + results.length + '\n\n失败：' + failed.map((r) => (r.name || '?') + '（' + (r.error || '未知') + '）').join('\n'));
+      }
+    } catch (err) {
+      alert('领取失败：' + ((err && err.message) || '未知错误'));
+    } finally {
+      if (typeof unsub === 'function') unsub();
+      claiming = false;
+      if (btnClaimAll) {
+        btnClaimAll.disabled = false;
+        btnClaimAll.textContent = '一键领取';
+      }
+    }
+  }
+
+  // ---------------- 运行缓存
+  function fmtCacheSize(n) {
+    if (n > 1024 * 1024 * 1024) return (n / 1024 / 1024 / 1024).toFixed(1) + ' GB';
+    return Math.max(1, Math.round(n / 1024 / 1024)) + ' MB';
+  }
+
+  async function openCacheDialog() {
+    const res = await window.forgeGui.listCaches();
+    if (!res || !res.ok) {
+      alert('读取缓存目录失败：' + ((res && res.error) || '未知错误'));
+      return;
+    }
+    const items = res.items || [];
+    const overlay = document.createElement('div');
+    overlay.className = 'overlay';
+    overlay.innerHTML = `
+      <div class="dialog" role="dialog" aria-modal="true">
+        <div class="dialog-title">清理运行缓存</div>
+        <div class="dialog-body">单文件 exe 会把运行环境解包到这些目录（每个约 300 MB）。删除后下次启动会重新解包（约 4 秒），登录状态不会受影响。</div>
+        <div class="cache-list"></div>
+        <div class="dialog-actions">
+          <button class="mini-btn" data-act="cancel" type="button">关闭</button>
+          <button class="mini-btn danger-solid" data-act="ok" type="button">删除选中</button>
+        </div>
+      </div>`;
+    const listEl = overlay.querySelector('.cache-list');
+    if (!items.length) {
+      listEl.innerHTML = '<div class="cache-empty">没有找到任何缓存目录</div>';
+    }
+    for (const it of items) {
+      const row = document.createElement('label');
+      row.className = 'cache-item';
+      row.innerHTML = `<input type="checkbox" value="" /><span class="cache-name"></span><span class="cache-size"></span>`;
+      row.querySelector('input').checked = true;
+      row.querySelector('input').dataset.path = it.path;
+      row.querySelector('.cache-name').textContent = it.name;
+      row.querySelector('.cache-size').textContent = fmtCacheSize(it.size);
+      listEl.appendChild(row);
+    }
+    const close = () => {
+      overlay.classList.remove('show');
+      setTimeout(() => overlay.remove(), 160);
+    };
+    overlay.addEventListener('click', async (e) => {
+      const act = e.target && e.target.dataset && e.target.dataset.act;
+      if (e.target === overlay) return close();
+      if (act === 'cancel') return close();
+      if (act === 'ok') {
+        const paths = [...listEl.querySelectorAll('input[type=checkbox]')]
+          .filter((c) => c.checked)
+          .map((c) => c.dataset.path);
+        if (!paths.length) return close();
+        const r = await window.forgeGui.deleteCaches(paths);
+        const failed = ((r && r.results) || []).filter((x) => !x.ok);
+        if (failed.length) alert('部分目录没能删除（可能正在运行）：\n' + failed.map((f) => f.path + '\n  ' + (f.error || '')).join('\n'));
+        close();
+      }
+    });
+    document.getElementById('window').appendChild(overlay);
+    requestAnimationFrame(() => overlay.classList.add('show'));
+  }
+
+  if (btnClaimAll) btnClaimAll.addEventListener('click', () => claimAll());
+  if (btnCleanCache) btnCleanCache.addEventListener('click', () => openCacheDialog());
   (async function init() {
     try {
       const s = await window.forgeGui.settings();
+      savedSettings = s || {};
       setTheme((s && s.theme) || 'dark');
     } catch (_) {
       setTheme('dark');

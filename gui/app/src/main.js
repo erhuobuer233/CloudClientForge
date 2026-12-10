@@ -16,6 +16,7 @@ const {
   Menu,
   Tray,
   nativeImage,
+  session,
 } = require('electron');
 const path = require('node:path');
 const fs = require('node:fs');
@@ -114,6 +115,7 @@ function createWindow() {
       nodeIntegration: false,
       sandbox: true,
       spellcheck: false,
+      backgroundThrottling: false,
     },
   });
 
@@ -218,6 +220,7 @@ function createLauncherWindow() {
       nodeIntegration: false,
       sandbox: true,
       spellcheck: false,
+      backgroundThrottling: false,
     },
   });
 
@@ -831,6 +834,206 @@ ipcMain.on('gui:close', (e) => {
   }
 });
 
+// ---------------------------------------------------------------- 自动领取（隐藏窗口，复用客户端登录态）
+
+const APP_DATA_DIR = process.env.APPDATA || path.join(require('node:os').homedir(), 'AppData', 'Roaming');
+const claimSessions = new Map();
+
+/** 从生成的客户端目录读出：产品名（决定 %APPDATA% 目录）、入口网址 */
+function readClientMeta(dir) {
+  const pkg = JSON.parse(fs.readFileSync(path.join(dir, 'app', 'package.json'), 'utf8'));
+  const product = pkg.productName || pkg.name || '';
+  let url = null;
+  try {
+    const src = fs.readFileSync(path.join(dir, 'app', 'src', 'main.js'), 'utf8');
+    const m = src.match(/const CLOUD_URL = '([^']+)'/);
+    if (m) url = m[1];
+  } catch (_) {}
+  return {
+    product,
+    url,
+    userDataPath: product ? path.join(APP_DATA_DIR, product) : null,
+  };
+}
+
+/** 和客户端共用同一个浏览器配置目录 -> 已登录状态可以直接复用 */
+function sessionForProfile(dir) {
+  if (claimSessions.has(dir)) return claimSessions.get(dir);
+  const ses = session.fromPath(dir, { cache: false });
+  claimSessions.set(dir, ses);
+  return ses;
+}
+
+/**
+ * 打开一次页面（隐藏窗口）让站点自己完成领取，然后立刻销毁。
+ * 领取是站点在加载后自动做的，所以这里只需停留一小会儿。
+ */
+function runClaim(meta, dwellMs) {
+  return new Promise((resolve, reject) => {
+    let ses;
+    try {
+      ses = sessionForProfile(meta.userDataPath);
+    } catch (err) {
+      reject(new Error('无法复用登录状态：' + ((err && err.message) || err)));
+      return;
+    }
+    let win;
+    try {
+      win = new BrowserWindow({
+        show: false,
+        width: 1100,
+        height: 760,
+        webPreferences: {
+          session: ses,
+          sandbox: true,
+          contextIsolation: true,
+          nodeIntegration: false,
+          backgroundThrottling: false,
+          paintWhenInitiallyHidden: true,
+        },
+      });
+    } catch (err) {
+      reject(new Error('创建窗口失败（该客户端可能正在运行）：' + ((err && err.message) || err)));
+      return;
+    }
+
+    let settled = false;
+    const finish = (err) => {
+      if (settled) return;
+      settled = true;
+      try {
+        if (win && !win.isDestroyed()) win.destroy();
+      } catch (_) {}
+      if (err) reject(err);
+      else resolve(true);
+    };
+
+    win.webContents.setWindowOpenHandler(() => ({ action: 'deny' }));
+    win.webContents.on('did-fail-load', (_e, code, desc) => {
+      // -3 = 被主动取消，忽略；其它错误照样等一会再关，避免站点自动重定向时误判
+      if (code === -3) return;
+    });
+
+    const timer = setTimeout(() => finish(new Error('等待超时')), dwellMs + 20000);
+    win
+      .loadURL(meta.url)
+      .catch(() => {})
+      .finally(() => {
+        setTimeout(() => {
+          clearTimeout(timer);
+          finish(null);
+        }, dwellMs);
+      });
+  });
+}
+
+ipcMain.handle('gui:claim-run', async (e, exePaths) => {
+  const list = Array.isArray(exePaths) ? exePaths : [];
+  const results = [];
+  for (let i = 0; i < list.length; i++) {
+    let dir;
+    try {
+      dir = path.dirname(clientsGuard(list[i]));
+    } catch (err) {
+      results.push({ ok: false, name: '', error: (err && err.message) || String(err) });
+      continue;
+    }
+    let meta;
+    try {
+      meta = readClientMeta(dir);
+    } catch (err) {
+      results.push({ ok: false, name: path.basename(dir), error: '读不到客户端信息' });
+      continue;
+    }
+    const label = meta.product || path.basename(dir);
+    if (!meta.url) {
+      results.push({ ok: false, name: label, error: '读不到入口网址' });
+      continue;
+    }
+    const send = (stage, extra) => {
+      try {
+        if (!e.sender.isDestroyed()) e.sender.send('gui:claim-progress', { index: i, total: list.length, name: label, stage, ...extra });
+      } catch (_) {}
+    };
+    send('open');
+    try {
+      await runClaim(meta, 9000);
+      results.push({ ok: true, name: label });
+      send('done');
+    } catch (err) {
+      results.push({ ok: false, name: label, error: (err && err.message) || String(err) });
+      send('fail', { error: (err && err.message) || String(err) });
+    }
+  }
+  return { ok: results.every((r) => r.ok), results };
+});
+
+// ---------------------------------------------------------------- 运行缓存（单文件 exe 自解压目录）
+
+function dirSizeSync(root) {
+  let total = 0;
+  const stack = [root];
+  while (stack.length) {
+    const cur = stack.pop();
+    let ents;
+    try {
+      ents = fs.readdirSync(cur, { withFileTypes: true });
+    } catch (_) {
+      continue;
+    }
+    for (const ent of ents) {
+      const fp = path.join(cur, ent.name);
+      if (ent.isDirectory()) stack.push(fp);
+      else {
+        try {
+          total += fs.statSync(fp).size;
+        } catch (_) {}
+      }
+    }
+  }
+  return total;
+}
+
+ipcMain.handle('gui:list-caches', () => {
+  const base = process.env.LOCALAPPDATA || '';
+  if (!base) return { ok: false, items: [], error: '找不到 LOCALAPPDATA' };
+  let ents = [];
+  try {
+    ents = fs.readdirSync(base, { withFileTypes: true });
+  } catch (err) {
+    return { ok: false, items: [], error: (err && err.message) || String(err) };
+  }
+  const items = [];
+  for (const ent of ents) {
+    if (!ent.isDirectory() || !/Desktop$/i.test(ent.name)) continue;
+    const dir = path.join(base, ent.name);
+    // 只认我们自己生成的缓存：必须带 runtime 子目录，避免误列/误删别的软件目录
+    if (!fs.existsSync(path.join(dir, 'runtime'))) continue;
+    items.push({ name: ent.name, path: dir, size: dirSizeSync(dir) });
+  }
+  items.sort((a, b) => b.size - a.size);
+  return { ok: true, items };
+});
+
+ipcMain.handle('gui:delete-caches', (_e, targets) => {
+  const base = (process.env.LOCALAPPDATA || '').toLowerCase();
+  const results = [];
+  for (const p of Array.isArray(targets) ? targets : []) {
+    const abs = path.resolve(String(p || ''));
+    const okPath = base && abs.toLowerCase().startsWith(base) && /Desktop$/i.test(path.basename(abs));
+    if (!okPath) {
+      results.push({ path: abs, ok: false, error: '路径不安全，已跳过' });
+      continue;
+    }
+    try {
+      fs.rmSync(abs, { recursive: true, force: true, maxRetries: 3 });
+      results.push({ path: abs, ok: true });
+    } catch (err) {
+      results.push({ path: abs, ok: false, error: (err && err.message) || String(err) });
+    }
+  }
+  return { ok: results.every((r) => r.ok), results };
+});
 // ---------------------------------------------------------------- 启动
 
 if (!singleInstance) {

@@ -41,7 +41,10 @@
             <div class="launcher-title">已生成的客户端</div>
             <div class="launcher-sub" id="launcherSub">从 Cloudgame\ 扫到的成品，双击卡片或点「启动」直接运行</div>
           </div>
-          <button id="btnRefreshClients" class="mini-btn" type="button">刷新</button>
+          <div class="launcher-head-actions">
+            <button id="btnClaimAll" class="mini-btn accent hidden" type="button" title="打开每个已开启「自动领取」的客户端页面（隐藏窗口），领取完自动关闭">一键领取</button>
+            <button id="btnRefreshClients" class="mini-btn" type="button">刷新</button>
+          </div>
         </div>
 
         <div id="clientList" class="client-list"></div>
@@ -55,6 +58,7 @@
           <span class="foot-ver" id="verText">v—</span>
           <span class="foot-sep">·</span>
           <span class="foot-update" id="updateText">检查更新中…</span>
+          <button id="btnCleanCache" class="mini-btn ghost" type="button" title="清理单文件 exe 的解包缓存">缓存</button>
           <button id="btnCheckUpdate" class="mini-btn ghost" type="button">检查更新</button>
         </footer>
       </main>

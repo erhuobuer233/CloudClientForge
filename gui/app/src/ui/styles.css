@@ -1740,3 +1740,77 @@ body {
   background: rgba(251, 191, 36, 0.22);
   border-color: rgba(200, 140, 0, 0.4);
 }
+/* 一键领取 / 自动领取徽标 / 缓存清理 */
+.launcher-head-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.client-badge.claim {
+  color: #a7f3d0;
+  background: rgba(16, 185, 129, 0.16);
+  border-color: rgba(16, 185, 129, 0.4);
+}
+
+:root[data-theme='light'] .client-badge.claim {
+  color: #065f46;
+  background: rgba(16, 185, 129, 0.16);
+  border-color: rgba(6, 95, 70, 0.3);
+}
+
+.cache-list {
+  max-height: 300px;
+  overflow: auto;
+  margin: 4px 0 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.cache-item {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 8px 12px;
+  border-radius: 12px;
+  background: rgba(255, 255, 255, 0.05);
+  border: 1px solid rgba(150, 170, 255, 0.16);
+  cursor: pointer;
+}
+
+.cache-item:hover {
+  background: rgba(255, 255, 255, 0.09);
+}
+
+.cache-item input[type='checkbox'] {
+  accent-color: #8b7cff;
+  width: 15px;
+  height: 15px;
+  flex: none;
+}
+
+.cache-name {
+  flex: 1;
+  font-size: 12.5px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.cache-size {
+  color: var(--muted);
+  font-size: 12px;
+  flex: none;
+}
+
+.cache-empty {
+  color: var(--muted);
+  font-size: 12.5px;
+  padding: 10px 2px;
+}
+
+:root[data-theme='light'] .cache-item {
+  background: rgba(20, 24, 40, 0.04);
+  border-color: rgba(60, 70, 120, 0.14);
+}
