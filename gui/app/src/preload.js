@@ -23,6 +23,7 @@ contextBridge.exposeInMainWorld('forgeGui', {
   deleteClient: (p) => ipcRenderer.invoke('gui:client-delete', p),
   updateClient: (p) => ipcRenderer.invoke('gui:client-update', p),
   onClientUpdateLog: (cb) => ipcRenderer.on('gui:client-update-log', (_e, text) => cb(text)),
+  onClientUpdateProgress: (cb) => ipcRenderer.on('gui:client-update-progress', (_e, payload) => cb(payload)),
   claimRun: (paths) => ipcRenderer.invoke('gui:claim-run', paths),
   onClaimProgress: (cb) => ipcRenderer.on('gui:claim-progress', (_e, payload) => cb(payload)),
   updateRun: (info) => ipcRenderer.invoke('gui:update-run', info),

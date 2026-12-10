@@ -855,10 +855,74 @@ function clientsGuard(p) {
   return target;
 }
 
-let updateBusy = false;
+// ---- 客户端更新：串行排队（同一时间只跑一个，后来的自动排队）----
+const updateQueue = [];
+let updateRunner = null;
+let updateSeq = 0;
+
+function updateProgressSender(win) {
+  return (exePath, percent, stage, line) => {
+    if (!win || win.isDestroyed()) return;
+    try {
+      win.webContents.send('gui:client-update-progress', { exePath, percent, stage, line });
+    } catch (_) {}
+    if (line && String(line).trim()) {
+      try {
+        win.webContents.send('gui:client-update-log', line);
+      } catch (_) {}
+    }
+  };
+}
+
+async function runClientUpdate(job) {
+  const { exePath, dir, url, forge, notify } = job;
+  const forgeArgs = ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', forge, '-Url', url, '-Out', dir, '-Force'];
+  let percent = 2;
+  notify(exePath, percent, 'start', '开始更新：' + path.basename(dir));
+  const code = await new Promise((resolve) => {
+    const cp = spawn('powershell.exe', forgeArgs, {
+      windowsHide: true,
+      env: { ...process.env, ELECTRON_RUN_AS_NODE: '' },
+    });
+    const pipe = (stream) => {
+      stream.on('data', (buf) => {
+        const text = buf.toString('utf8');
+        // 从 "[3/6] 打包" 这类日志里推算进度
+        const m = text.match(/\[(\d)\s*\/\s*6\]/);
+        if (m) {
+          const step = Number(m[1]);
+          percent = Math.max(percent, Math.min(96, Math.round(((step - 1) / 6) * 100) + 4));
+        }
+        notify(exePath, percent, 'running', text);
+      });
+    };
+    pipe(cp.stdout);
+    pipe(cp.stderr);
+    cp.on('error', () => resolve(-1));
+    cp.on('exit', (c) => resolve(c));
+  });
+  notify(exePath, 100, code === 0 ? 'done' : 'fail', code === 0 ? '更新完成' : '更新失败（exit ' + code + '）');
+  return { ok: code === 0, code, url };
+}
+
+function pumpUpdateQueue() {
+  if (updateRunner || !updateQueue.length) return;
+  const job = updateQueue.shift();
+  updateRunner = (async () => {
+    try {
+      const res = await runClientUpdate(job);
+      job.resolve(res);
+    } catch (err) {
+      job.resolve({ ok: false, error: (err && err.message) || String(err) });
+    } finally {
+      updateRunner = null;
+      if (job.notify) job.notify(job.exePath, 100, 'finished', '');
+      pumpUpdateQueue();
+    }
+  })();
+}
 
 ipcMain.handle('gui:client-update', async (e, exePath) => {
-  if (updateBusy) return { ok: false, error: '已有更新任务在进行' };
   if (!forgeRoot) return { ok: false, error: '没找到生成器目录' };
 
   let p = null;
@@ -880,32 +944,19 @@ ipcMain.handle('gui:client-update', async (e, exePath) => {
   const forge = path.join(forgeRoot, 'forge.ps1');
   if (!fs.existsSync(forge)) return { ok: false, error: '找不到 forge.ps1' };
 
-  updateBusy = true;
-  const send = (text) => {
-    const win = BrowserWindow.fromWebContents(e.sender);
-    if (win && !win.isDestroyed()) win.webContents.send('gui:client-update-log', text);
-  };
-  try {
-    const code = await new Promise((resolve) => {
-      const cp = spawn(
-        'powershell.exe',
-        ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', forge, '-Url', url, '-Out', dir, '-Force'],
-        { windowsHide: true, env: { ...process.env, ELECTRON_RUN_AS_NODE: '' } }
-      );
-      const pipe = (stream) => {
-        stream.on('data', (buf) => send(buf.toString('utf8')));
-      };
-      pipe(cp.stdout);
-      pipe(cp.stderr);
-      cp.on('error', () => resolve(-1));
-      cp.on('exit', (c) => resolve(c));
-    });
-    return { ok: code === 0, code, url };
-  } finally {
-    updateBusy = false;
-  }
-});
+  // 同一个客户端已经在排队/在跑 -> 不重复加
+  const existing = updateQueue.find((j) => j.exePath === p);
+  if (existing) return { ok: false, queued: true, position: updateQueue.indexOf(existing) + 1, error: '已在更新队列中' };
 
+  const win = BrowserWindow.fromWebContents(e.sender);
+  const notify = updateProgressSender(win);
+  const id = ++updateSeq;
+  const position = updateQueue.length + (updateRunner ? 1 : 0) + 1;
+
+  updateQueue.push({ id, exePath: p, dir, url, forge, notify, resolve: () => {} });
+  pumpUpdateQueue();
+  return { ok: true, queued: true, position };
+});
 ipcMain.handle('gui:client-delete', (_e, exePath) => {
   try {
     const p = clientsGuard(exePath);

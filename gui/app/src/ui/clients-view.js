@@ -204,24 +204,73 @@
       }
     }
 
+    // 更新：支持排队 + 行内进度条
+    const updatingRows = new Map();   // exePath -> { btn, oldText, bar, fill }
+
+    function attachProgress(item, btn, oldText) {
+      let bar = null;
+      let fill = null;
+      if (btn && btn.parentElement && btn.parentElement.parentElement) {
+        const row = btn.closest('.client');
+        if (row) {
+          bar = document.createElement('div');
+          bar.className = 'client-progress';
+          fill = document.createElement('div');
+          fill.className = 'client-progress-fill';
+          bar.appendChild(fill);
+          row.appendChild(bar);
+        }
+      }
+      updatingRows.set(item.exePath, { btn, oldText, bar, fill, percent: 0 });
+    }
+
+    function detachProgress(exePath) {
+      const entry = updatingRows.get(exePath);
+      if (!entry) return;
+      if (entry.bar) entry.bar.remove();
+      if (entry.btn) {
+        entry.btn.disabled = false;
+        entry.btn.textContent = entry.oldText || '更新';
+      }
+      updatingRows.delete(exePath);
+    }
+
+    function onProgress(p) {
+      const entry = updatingRows.get(p.exePath);
+      if (!entry) return;
+      entry.percent = Math.max(entry.percent, p.percent || 0);
+      if (entry.fill) entry.fill.style.width = entry.percent + '%';
+      if (entry.btn && entry.percent < 100) entry.btn.textContent = '更新 ' + entry.percent + '%';
+      if (p.stage === 'done' || p.stage === 'fail') {
+        setTimeout(() => detachProgress(p.exePath), 600);
+        if (p.stage === 'done') setTimeout(() => refresh(), 700);
+      }
+    }
+
+    if (window.forgeGui.onClientUpdateProgress) {
+      window.forgeGui.onClientUpdateProgress(onProgress);
+    }
+
     async function doUpdate(item, btn) {
       const oldText = btn.textContent;
       btn.disabled = true;
-      btn.textContent = '更新中…';
-      toast('正在用 v' + (window.__ccfVersion || '') + ' 重新生成：' + item.name);
+      btn.textContent = '排队中…';
+      attachProgress(item, btn, oldText);
       try {
         const res = await window.forgeGui.updateClient(item.exePath);
         if (res && res.ok) {
-          toast('已更新：' + item.name);
-          refresh();
+          if (res.position > 1) {
+            btn.textContent = '排队 #' + res.position;
+          } else {
+            btn.textContent = '更新 0%';
+          }
         } else {
-          toast('更新失败：' + ((res && res.error) || ('exit ' + (res && res.code))), 'error');
+          detachProgress(item.exePath);
+          toast('更新失败：' + ((res && res.error) || '未知错误'), 'error');
         }
       } catch (err) {
+        detachProgress(item.exePath);
         toast('更新失败：' + ((err && err.message) || '未知错误'), 'error');
-      } finally {
-        btn.disabled = false;
-        btn.textContent = oldText;
       }
     }
 
