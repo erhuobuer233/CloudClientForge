@@ -209,8 +209,13 @@
       btnUpdateAll.textContent = '排队中…';
     }
     try {
-      const n = await view.updateAll();
-      if (btnUpdateAll) btnUpdateAll.textContent = n ? '已排队 ' + n + ' 个' : '一键更新';
+      const r = await view.updateAll();
+      const n = r && typeof r === 'object' ? r.queued : r || 0;
+      const manual = r && typeof r === 'object' ? r.manual || 0 : 0;
+      if (btnUpdateAll) {
+        if (manual) btnUpdateAll.textContent = '需手动更新 ' + manual + ' 个';
+        else btnUpdateAll.textContent = n ? '已排队 ' + n + ' 个' : '全部已是最新';
+      }
     } finally {
       setTimeout(() => {
         if (btnUpdateAll) {

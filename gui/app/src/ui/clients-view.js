@@ -343,7 +343,7 @@
       let btnUpdate = null;
       if (item.outdated && item.canUpdate) {
         btnUpdate = document.createElement('button');
-        btnUpdate.className = 'mini-btn accent';
+        btnUpdate.className = 'mini-btn accent update';
         btnUpdate.type = 'button';
         btnUpdate.textContent = '更新';
         btnUpdate.title = '用当前版本的 CloudClientForge 重新生成这个客户端';
@@ -425,6 +425,7 @@
       }
     }
 
+    /** 一键更新：只处理「用旧版生成器做的、且能读出入口网址」的客户端。 */
     async function updateAll() {
       let list = [];
       try {
@@ -432,17 +433,28 @@
       } catch (_) {
         return 0;
       }
+      const targets = list.filter((it) => it.outdated && it.canUpdate);
+      const manual = list.filter((it) => it.outdated && !it.canUpdate);
       let queued = 0;
-      for (const item of list) {
+      for (const item of targets) {
         const entry = rowByPath.get(item.exePath);
-        const btn = entry ? entry.row.querySelector('.mini-btn') : null;
-        attachProgress(item, btn, btn ? btn.textContent : '更新');
+        // 只有需要更新的行才有「更新」按钮；别误抓到同一行的「启动」按钮
+        const btn = entry ? entry.row.querySelector('.mini-btn.update') : null;
+        const oldText = btn ? btn.textContent : '更新';
+        if (btn) {
+          btn.disabled = true;
+          btn.textContent = '排队中…';
+        }
+        attachProgress(item, btn, oldText);
         try {
           const res = await window.forgeGui.updateClient(item.exePath);
           if (res && res.ok) queued += 1;
-        } catch (_) {}
+          else detachProgress(item.exePath);
+        } catch (_) {
+          detachProgress(item.exePath);
+        }
       }
-      return queued;
+      return { queued, manual: manual.length, total: targets.length };
     }
 
     return { refresh, toast, updateAll };

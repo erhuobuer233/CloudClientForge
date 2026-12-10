@@ -106,8 +106,17 @@ Write-Host '-- 生成 Release 说明 ...'
 $tplPath = Join-Path $root 'docs\release-notes-template.md'
 $notesPath = Join-Path $OutDir 'RELEASE_NOTES.md'
 if (Test-Path $tplPath) {
+    # 根目录本身不一定是 git 仓库：本项目约定源码仓库在同级 source\ 里，
+    # 而 CI 里 checkout 出来的就是根目录，所以两个都试一下。
     $commit = ''
-    try { $commit = (& git -C $root rev-parse --short HEAD 2>$null) } catch { }
+    $gitDir = $null
+    foreach ($cand in @($root, (Join-Path $root 'source'))) {
+        if ($cand -and (Test-Path (Join-Path $cand '.git'))) { $gitDir = $cand; break }
+    }
+    if ($gitDir) {
+        try { $commit = [string](& git -C $gitDir rev-parse --short HEAD 2>$null) } catch { }
+        $commit = $commit.Trim()
+    }
     $text = [System.IO.File]::ReadAllText($tplPath, [System.Text.Encoding]::UTF8)
     $text = $text.Replace('{{VERSION}}', $Version).
         Replace('{{SHA256}}', $sha).

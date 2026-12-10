@@ -39,8 +39,8 @@ if (-not $Version) {
     $candidate = if ($env:GITHUB_REF_NAME) { $env:GITHUB_REF_NAME } else { '' }
     if ($candidate -match '^v?(\d+\.\d+\.\d+)$') { $Version = $Matches[1] }
 }
-# 注意：不要从上次生成的 package.json 读版本，否则本地构建会在 1.0.0 / 1.0.1 之间漂移。
-# 版本只来自 -Version 或 CI 的 tag，其它情况固定 1.0.0。
+# 注意：不要从上次生成的 package.json 读版本，否则本地构建会在旧版本号之间漂移。
+# 版本来源优先级：-Version 参数 > CI 的 tag > 根目录 VERSION 文件 > 兜底 1.0.0。
 if (-not $Version) {
     $vf = Join-Path $root 'VERSION'
     if (Test-Path $vf) {
