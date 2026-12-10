@@ -62,8 +62,12 @@ New-Item -ItemType Directory -Force -Path $inner | Out-Null
 
 $excludeDirs = @(
     (Join-Path $root 'toolchain\node_modules'),
+    (Join-Path $root 'toolchain\node_modules.bak'),
     (Join-Path $root 'Cloudgame'),
-    (Join-Path $root '_build\gui-release'),
+    (Join-Path $root '_build'),
+    (Join-Path $root 'source'),
+    (Join-Path $root 'Release'),
+    (Join-Path $root '_backup'),
     (Join-Path $root '.git'),
     (Join-Path $root '.github'),
     (Join-Path $root 'release-assets')

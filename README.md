@@ -458,3 +458,27 @@ npm install electron@44.7.2 electron-builder@26.15.3
 
 > 生成出来的客户端具体表现（登录、开始游戏自动全屏等）取决于站点本身；
 > 「进入游戏」的判据可以用 `-ProbeSelectors` 按站点微调。
+## 项目目录（D:\dsh\CCF）
+
+```
+CCF\
+  CloudClientForge.exe    打包好的单文件启动器
+  forge.ps1 / forge.cmd   生成客户端的主脚本（CLI）
+  lib\  tools\  gui\  docs\  .github\
+  Cloudgame\              生成的客户端都放这里
+  toolchain\              Electron / electron-builder 依赖（不随发布包分发）
+  source\                 git 仓库（源码镜像，用于提交/发布）
+  Release\                每次发布后留档的 zip + SHA256（zip 不进 git）
+  _build\                 构建中间产物
+  _backup\                源码备份
+```
+
+## 发布约定
+
+发完 GitHub Release 后，把对应 zip 再存一份到 `Release\`：
+
+```powershell
+powershell -ExecutionPolicy Bypass -File tools\make-release.ps1 -Version <版本> -OutDir Release
+```
+
+（该脚本与 CI 用同一套打包逻辑；`Release\README.md` 会记录文件与 SHA256）
