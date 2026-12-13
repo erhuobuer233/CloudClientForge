@@ -298,7 +298,12 @@
       if (st.status === 'loading') return '时长读取中…';
       if (st.status === 'error') return '时长：' + (st.error || '读取失败');
       const d = st.data || {};
-      const parts = ['免费 ' + fmtDuration(d.freeMinutes), '付费 ' + fmtDuration(d.paidMinutes)];
+      const parts = [];
+      if (Number.isFinite(Number(d.freeMinutes)) && Number.isFinite(Number(d.paidMinutes))) {
+        parts.push('免费 ' + fmtDuration(d.freeMinutes), '付费 ' + fmtDuration(d.paidMinutes));
+      } else if (d.totalMinutes !== undefined) {
+        parts.push('剩余 ' + fmtDuration(d.totalMinutes));
+      }
       const card = d.card || {};
       if (card.active) {
         if (card.remainingMs) {
@@ -324,7 +329,13 @@
       const rec = rowByPath.get(exePath);
       if (!rec) return;
       const el = rec.row.querySelector('.client-time');
-      if (el) el.textContent = durationText(rec.item);
+      if (!el) return;
+      const st = durationState.get(exePath);
+      el.textContent = durationText(rec.item);
+      el.title =
+        st && st.status === 'ok' && st.data && st.data.approximate
+          ? '这些字段是自动识别的，单位可能不准；可在 duration-adapters.json 里按域名精确配置'
+          : '';
     }
 
     /** 读取列表里这些客户端的时长；force=true 时忽略缓存（点「刷新」时用） */

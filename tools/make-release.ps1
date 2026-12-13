@@ -1,4 +1,4 @@
-﻿# 打一个可发布的便携包（给 Release 用）
+# 打一个可发布的便携包（给 Release 用）
 #
 # 做的事：
 #   1) 调 tools\build-gui.ps1 生成 CloudClientForge.exe（可 -SkipBuild 跳过）
@@ -76,8 +76,13 @@ $excludeFiles = @('*.zip', 'package-lock.json', 'PayloadInfo.cs', 'favicon-downl
 robocopy $root $inner /E /XD @excludeDirs /XF @excludeFiles /NFL /NDL /NJH /NJS /R:1 /W:1 | Out-Null
 if ($LASTEXITCODE -ge 8) { throw "robocopy 失败（exit $LASTEXITCODE）" }
 
-# 便携包不需要 docs（讲原理用的）、也不需要 GUI 的构建中间产物
+# 便携包不需要 docs（讲原理用的），但时长适配器的说明要留给用户
+$adaptersDoc = Join-Path $root 'docs\duration-adapters.md'
 Remove-Item (Join-Path $inner 'docs') -Recurse -Force -ErrorAction SilentlyContinue
+if (Test-Path $adaptersDoc) {
+    New-Item -ItemType Directory -Force -Path (Join-Path $inner 'docs') | Out-Null
+    Copy-Item $adaptersDoc (Join-Path $inner 'docs\duration-adapters.md') -Force
+}
 
 # ---- 3. 压缩 ----
 Write-Host '-- 压缩 ...'

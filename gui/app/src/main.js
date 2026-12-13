@@ -1583,41 +1583,351 @@ function readClientPartition(dir) {
   return null;
 }
 
-/**
- * 从页面捕获到的 JSON 里找时长。目前覆盖两种云游戏平台的返回结构：
- *   · 鹰角系：wallet_info -> free_time_info / pay_time_info / play_card_info（秒 / 过期时间戳）
- *   · manjuu 系：user/online 内的 userAssetDetail（分钟 / 畅玩卡剩余毫秒）
- */
-function findDurationInHits(hits) {
-  const list = Array.isArray(hits) ? hits : [];
-  for (const h of list) {
-    let json = null;
+// ---- 时长解析：内置平台 → 用户配置 → 通用推断 ----
+
+const DURATION_TIME_WORD = /(time|minute|second|duration|balance|remain|left|quota|credit|hour)/;
+const DURATION_CARD_WORD = /(unlimited|playcard|passcard|vip|member|card|privilege)/;
+
+function readJsonSafe(body) {
+  try {
+    return JSON.parse(body);
+  } catch (_) {
+    return null;
+  }
+}
+
+function getByPath(obj, dotted) {
+  const parts = String(dotted || '').split('.').filter(Boolean);
+  let cur = obj;
+  for (const k of parts) {
+    if (cur == null || typeof cur !== 'object') return undefined;
+    cur = cur[k];
+  }
+  return cur;
+}
+
+function unitFromKey(key) {
+  const k = String(key || '').toLowerCase();
+  if (/millis|_ms$|ms$/.test(k)) return 'milliseconds';
+  if (/minute|_min$|min$/.test(k)) return 'minutes';
+  if (/second|_sec$|sec$|_s$/.test(k)) return 'seconds';
+  return null;
+}
+
+function toMinutes(value, unit) {
+  const n = Number(value);
+  if (!Number.isFinite(n)) return 0;
+  if (unit === 'milliseconds') return Math.floor(n / 60000);
+  if (unit === 'seconds') return Math.floor(n / 60);
+  return Math.floor(n); // minutes
+}
+
+function normalizeExpire(value) {
+  const n = Number(value) || 0;
+  if (n > 1e12) return n;           // 毫秒时间戳
+  if (n > 1e9) return n * 1000;     // 秒时间戳
+  return 0;
+}
+
+const durationAdapterCache = new Map(); // 配置文件 -> { mtime, list }
+function readAdapterFile(file) {
+  try {
+    const st = fs.statSync(file);
+    const cached = durationAdapterCache.get(file);
+    if (cached && cached.mtime === st.mtimeMs) return cached.list;
+    const arr = JSON.parse(fs.readFileSync(file, 'utf8'));
+    const list = Array.isArray(arr) ? arr : [];
+    durationAdapterCache.set(file, { mtime: st.mtimeMs, list });
+    return list;
+  } catch (_) {
+    return [];
+  }
+}
+
+/** 用户可以在 CloudClientForge 目录 / %APPDATA%\\CloudClientForge 下放 duration-adapters.json */
+function loadDurationAdapters() {
+  const files = [];
+  try {
+    files.push(path.join(app.getPath('userData'), 'duration-adapters.json'));
+  } catch (_) {}
+  if (forgeRoot) files.push(path.join(forgeRoot, 'duration-adapters.json'));
+  const all = [];
+  for (const f of files) for (const item of readAdapterFile(f)) all.push(item);
+  return all;
+}
+
+function findAdapterForHost(host) {
+  if (!host) return null;
+  for (const spec of loadDurationAdapters()) {
+    if (!spec || !spec.host) continue;
     try {
-      json = JSON.parse(h.body);
-    } catch (_) {
+      if (new RegExp(String(spec.host), 'i').test(host)) return spec;
+    } catch (_) {}
+  }
+  return null;
+}
+
+function findDurationByConfig(parsed, host) {
+  const spec = findAdapterForHost(host);
+  if (!spec || (!spec.total && (!spec.free || !spec.paid))) return null;
+  for (const p of parsed) {
+    const unit = spec.unit || 'minutes';
+    const activeVal = spec.cardActive ? getByPath(p.json, spec.cardActive) : undefined;
+    const expireVal = spec.cardExpire ? getByPath(p.json, spec.cardExpire) : undefined;
+    const expireAt = normalizeExpire(expireVal);
+    const card = {
+      active: activeVal !== undefined ? !!activeVal : expireAt > Date.now(),
+      ...(expireAt ? { expireAt } : {}),
+    };
+
+    if (spec.total) {
+      const total = Number(getByPath(p.json, spec.total));
+      if (!Number.isFinite(total)) continue;
+      return { totalMinutes: toMinutes(total, unit), card, source: 'config' };
+    }
+
+    const free = Number(getByPath(p.json, spec.free));
+    const paid = Number(getByPath(p.json, spec.paid));
+    if (!Number.isFinite(free) && !Number.isFinite(paid)) continue;
+    return {
+      freeMinutes: toMinutes(free, unit),
+      paidMinutes: toMinutes(paid, unit),
+      card,
+      source: 'config',
+    };
+  }
+  return null;
+}
+
+/** 在对象树里找第一个同时含有这些 key 的对象（用于识别平台结构） */
+function findObjectByKeys(node, keys, depth) {
+  const d = depth || 0;
+  if (!node || typeof node !== 'object' || d > 4) return null;
+  if (Array.isArray(node)) {
+    for (const item of node.slice(0, 20)) {
+      const hit = findObjectByKeys(item, keys, d + 1);
+      if (hit) return hit;
+    }
+    return null;
+  }
+  if (keys.some((k) => Object.prototype.hasOwnProperty.call(node, k))) return node;
+  for (const v of Object.values(node)) {
+    const hit = findObjectByKeys(v, keys, d + 1);
+    if (hit) return hit;
+  }
+  return null;
+}
+
+/** 已知平台（字段固定，优先精确解析） */
+function parseBuiltinDuration(json) {
+  const data = json && json.data;
+  if (!data || typeof data !== 'object') return null;
+  const root = data;
+
+  // 鹰角：free_time_info / pay_time_info / play_card_info（秒）
+  if (root.free_time_info || root.pay_time_info || root.play_card_info) {
+    const seconds = (o) => Number(o && o.left_time_seconds) || 0;
+    const expire = Number(root.play_card_info && root.play_card_info.expire_time_seconds) || 0;
+    return {
+      freeMinutes: Math.floor(seconds(root.free_time_info) / 60),
+      paidMinutes: Math.floor(seconds(root.pay_time_info) / 60),
+      card: { active: expire * 1000 > Date.now(), expireAt: expire ? expire * 1000 : 0 },
+      source: 'hypergryph',
+    };
+  }
+
+  // manjuu：userAssetDetail（分钟 / 畅玩卡剩余毫秒）
+  const asset = root.userAssetDetail;
+  if (asset && (typeof asset.freeMinutesBalance === 'number' || typeof asset.paidMinutesBalance === 'number')) {
+    return {
+      freeMinutes: Number(asset.freeMinutesBalance) || 0,
+      paidMinutes: Number(asset.paidMinutesBalance) || 0,
+      card: { active: !!asset.unlimitedCardEffective, remainingMs: Number(asset.unlimitedCardRemainingMillis) || 0 },
+      source: 'manjuu',
+    };
+  }
+
+  // 完美 / 异环：getUserInfo 里的 remained*Duration（分钟；畅玩卡是「天」）
+  const wp = findObjectByKeys(root, ['remainedFreeDuration', 'remainedRechargeDuration', 'remainedDuration', 'remainedVipDuration'], 0);
+  if (wp) {
+    const vipDays = Number(wp.remainedVipDuration) || 0;
+    const card = { active: vipDays > 0, ...(vipDays > 0 ? { remainingMs: Math.round(vipDays * 86400000) } : {}) };
+    const hasFreePaid =
+      Number.isFinite(Number(wp.remainedFreeDuration)) || Number.isFinite(Number(wp.remainedRechargeDuration));
+    if (hasFreePaid) {
+      return {
+        freeMinutes: Number(wp.remainedFreeDuration) || 0,
+        paidMinutes: Number(wp.remainedRechargeDuration) || 0,
+        card,
+        source: 'wanmei',
+      };
+    }
+    if (Number.isFinite(Number(wp.remainedDuration))) {
+      return { totalMinutes: Number(wp.remainedDuration) || 0, card, source: 'wanmei' };
+    }
+  }
+  return null;
+}
+
+/**
+ * 通用推断：在一层对象里同时找到「免费」和「付费」两种时间字段就认为命中。
+ * 常见命名都能覆盖：freeTime / free_minutes / remainFreeSeconds / paidTime / payMinutesBalance …
+ * 单位优先看字段名（minute / second / ms），看不出来按秒处理，并标记 approximate。
+ */
+function pickGenericCard(cards) {
+  let active = false;
+  let expireAt = 0;
+  for (const c of cards) {
+    if (typeof c.val === 'boolean') {
+      if (c.val) active = true;
       continue;
     }
-    const data = json && json.data;
-    if (!data || typeof data !== 'object') continue;
+    const n = Number(c.val) || 0;
+    if (n <= 0) continue;
+    const exp = normalizeExpire(n);
+    if (exp) {
+      expireAt = exp;
+      if (exp > Date.now()) active = true;
+    } else {
+      // 剩余秒/分钟之类的数值：只判断「有卡」
+      active = true;
+    }
+  }
+  return { active, ...(expireAt ? { expireAt } : {}) };
+}
 
-    if (data.free_time_info || data.pay_time_info || data.play_card_info) {
-      const seconds = (o) => Number(o && o.left_time_seconds) || 0;
-      const expire = Number(data.play_card_info && data.play_card_info.expire_time_seconds) || 0;
-      return {
-        freeMinutes: Math.floor(seconds(data.free_time_info) / 60),
-        paidMinutes: Math.floor(seconds(data.pay_time_info) / 60),
-        card: { active: expire * 1000 > Date.now(), expireAt: expire ? expire * 1000 : 0 },
-      };
+function parseGenericDuration(json) {
+  const root = json && json.data !== undefined ? json.data : json;
+  if (!root || typeof root !== 'object') return null;
+  let found = null;
+  let totalCandidate = null;
+
+  const walk = (node, depth) => {
+    if (found || !node || typeof node !== 'object' || depth > 4) return;
+    if (Array.isArray(node)) {
+      node.slice(0, 20).forEach((x) => walk(x, depth + 1));
+      return;
     }
 
-    const asset = data.userAssetDetail;
-    if (asset && (typeof asset.freeMinutesBalance === 'number' || typeof asset.paidMinutesBalance === 'number')) {
-      return {
-        freeMinutes: Number(asset.freeMinutesBalance) || 0,
-        paidMinutes: Number(asset.paidMinutesBalance) || 0,
-        card: { active: !!asset.unlimitedCardEffective, remainingMs: Number(asset.unlimitedCardRemainingMillis) || 0 },
-      };
+    const free = [];
+    const paid = [];
+    const cards = [];
+    for (const [k, v] of Object.entries(node)) {
+      const key = k.toLowerCase();
+      const num = typeof v === 'number' ? v : (typeof v === 'string' && /^\d+$/.test(v) ? Number(v) : null);
+      if (num !== null) {
+        if (DURATION_TIME_WORD.test(key) && /(free|gift|bonus)/.test(key)) free.push({ key: k, val: num });
+        else if (DURATION_TIME_WORD.test(key) && /(paid|pay|premium|recharge)/.test(key)) paid.push({ key: k, val: num });
+        else if (DURATION_CARD_WORD.test(key)) cards.push({ key: k, val: num });
+      } else if (typeof v === 'boolean' && DURATION_CARD_WORD.test(key)) {
+        cards.push({ key: k, val: v });
+      }
     }
+    // 只有单独的 free / paid 也算（很多接口就这么写）
+    if (!free.length && typeof node.free === 'number') free.push({ key: 'free', val: node.free });
+    if (!paid.length && typeof node.paid === 'number') paid.push({ key: 'paid', val: node.paid });
+
+    if (free.length && paid.length) {
+      const f = free[0];
+      const p = paid[0];
+      const unit = unitFromKey(f.key) || unitFromKey(p.key) || 'seconds';
+      found = {
+        freeMinutes: toMinutes(f.val, unit),
+        paidMinutes: toMinutes(p.val, unit),
+        card: pickGenericCard(cards),
+        source: 'generic',
+        approximate: true,
+      };
+      return;
+    }
+
+    // 只有「剩余总时长」的站点（remainDuration / leftTime …）
+    if (!totalCandidate) {
+      for (const [k, v] of Object.entries(node)) {
+        const key = k.toLowerCase();
+        if (!/^(remain|left|surplus)/.test(key) || !DURATION_TIME_WORD.test(key)) continue;
+        const num = typeof v === 'number' ? v : (typeof v === 'string' && /^\d+$/.test(v) ? Number(v) : null);
+        if (num !== null && num >= 0) {
+          totalCandidate = { key: k, val: num, cards };
+          break;
+        }
+      }
+    }
+
+    for (const v of Object.values(node)) walk(v, depth + 1);
+  };
+
+  walk(root, 0);
+  if (found) return found;
+  if (totalCandidate) {
+    return {
+      totalMinutes: toMinutes(totalCandidate.val, unitFromKey(totalCandidate.key) || 'seconds'),
+      card: pickGenericCard(totalCandidate.cards),
+      source: 'generic',
+      approximate: true,
+    };
+  }
+  return null;
+}
+
+/** 记录接口字段结构（只有 key 和类型，不含具体数值），方便以后给新站点加适配 */
+function dumpDurationShape(hits, host) {
+  if (!host) return;
+  const shapes = [];
+  const seen = new Set();
+  const walk = (node, prefix, depth) => {
+    if (!node || typeof node !== 'object' || depth > 6 || shapes.length > 400) return;
+    for (const [k, v] of Object.entries(node)) {
+      const p = prefix ? prefix + '.' + k : k;
+      if (v && typeof v === 'object') {
+        walk(v, p, depth + 1);
+        continue;
+      }
+      const type = v === null ? 'null' : typeof v;
+      const looksNumeric = type === 'number' || type === 'boolean' || (type === 'string' && /^\d{1,12}$/.test(v));
+      if (looksNumeric && !seen.has(p)) {
+        seen.add(p);
+        shapes.push(p + ':' + type);
+      }
+    }
+  };
+  for (const h of Array.isArray(hits) ? hits : []) {
+    const j = readJsonSafe(h.body);
+    if (!j) continue;
+    walk(j.data !== undefined ? j.data : j, '', 0);
+  }
+  try {
+    const dir = path.join(app.getPath('userData'), 'duration-shapes');
+    fs.mkdirSync(dir, { recursive: true });
+    fs.writeFileSync(
+      path.join(dir, host + '.json'),
+      JSON.stringify({ host, at: new Date().toISOString(), keys: shapes }, null, 2),
+      'utf8'
+    );
+  } catch (_) {}
+}
+
+/** 从页面捕获到的 JSON 里找时长：用户配置 > 内置平台 > 通用推断 */
+function findDurationInHits(hits, host) {
+  const list = Array.isArray(hits) ? hits : [];
+  const parsed = [];
+  for (const h of list) {
+    const json = readJsonSafe(h.body);
+    if (json) parsed.push({ url: h.url, json });
+  }
+  if (!parsed.length) return null;
+
+  const custom = findDurationByConfig(parsed, host);
+  if (custom) return custom;
+
+  for (const p of parsed) {
+    const builtin = parseBuiltinDuration(p.json);
+    if (builtin) return builtin;
+  }
+
+  for (const p of parsed) {
+    const generic = parseGenericDuration(p.json);
+    if (generic) return generic;
   }
   return null;
 }
@@ -1651,6 +1961,10 @@ async function readClientDurations(exePath, force) {
     }
 
     let win = null;
+    let host = '';
+    try {
+      host = new URL(meta.url).hostname;
+    } catch (_) {}
     const result = await new Promise((resolve) => {
       let settled = false;
       const done = (r) => {
@@ -1658,7 +1972,14 @@ async function readClientDurations(exePath, force) {
         settled = true;
         resolve(r);
       };
-      const timer = setTimeout(() => done({ error: '读取超时（可能未登录）' }), DURATION_TIMEOUT);
+      let lastHits = [];
+      const timer = setTimeout(() => {
+        // 没认出来：把接口字段结构（只有 key，不含值）记下来，方便以后加适配
+        try {
+          dumpDurationShape(lastHits, host);
+        } catch (_) {}
+        done({ error: '读取超时（可能未登录或接口不认识）' });
+      }, DURATION_TIMEOUT);
 
       try {
         win = new BrowserWindow({
@@ -1684,7 +2005,8 @@ async function readClientDurations(exePath, force) {
           if (settled) return;
           try {
             const hits = await win.webContents.executeJavaScript('window.__ccfHits || []', true);
-            const found = findDurationInHits(hits);
+            lastHits = hits;
+            const found = findDurationInHits(hits, host);
             if (found) {
               clearTimeout(timer);
               return done(found);
@@ -1693,7 +2015,10 @@ async function readClientDurations(exePath, force) {
           if (!settled) setTimeout(poll, 600);
         };
 
-        win.loadURL(meta.url).catch(() => {});
+        // 有些站点的时长只在「账户 / 用户中心」页面才请求，适配器里可以用 url 指定要打开的页面
+        const adapter = findAdapterForHost(host);
+        const pageUrl = adapter && adapter.url ? String(adapter.url) : meta.url;
+        win.loadURL(pageUrl).catch(() => {});
         setTimeout(poll, 900);
       } catch (err) {
         clearTimeout(timer);
@@ -1865,5 +2190,12 @@ app.on('before-quit', () => {
 
 // 便于自动化测试（正常运行时不会设置这个环境变量）
 if (process.env.CCF_EXPORT_INTERNALS) {
-  module.exports = { findDurationInHits, readClientDurations };
+  module.exports = {
+    findDurationInHits,
+    readClientDurations,
+    parseGenericDuration,
+    parseBuiltinDuration,
+    toMinutes,
+    dumpDurationShape,
+  };
 }
