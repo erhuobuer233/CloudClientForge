@@ -1,4 +1,4 @@
-# 打一个可发布的便携包（给 Release 用）
+﻿# 打一个可发布的便携包（给 Release 用）
 #
 # 做的事：
 #   1) 调 tools\build-gui.ps1 生成 CloudClientForge.exe（可 -SkipBuild 跳过）
