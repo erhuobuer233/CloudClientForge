@@ -1560,10 +1560,88 @@ ipcMain.handle('gui:claim-run', async (e, exePaths) => {
 
 // ---------------------------------------------------------------- 时长（免费 / 付费 / 畅玩卡）
 
-const DURATION_TTL = 2 * 60 * 1000;   // 普通刷新的缓存时间；点「刷新」会强制重新读
+const DURATION_TTL = 10 * 60 * 1000;  // 普通刷新的缓存时间；点「刷新」会强制重新读
 const DURATION_TIMEOUT = 15000;       // 单个客户端最多等多久
 const durationCache = new Map();      // exePath -> { ts, result }
 const durationReads = new Map();      // exePath -> Promise（避免重复开窗口）
+
+// 读时长时只读客户端配置的「副本」，绝不碰原始目录，避免影响客户端登录状态
+const DURATION_SKIP_DIRS = new Set([
+  'Cache',
+  'Code Cache',
+  'GPUCache',
+  'GPUPersistentCache',
+  'DawnGraphiteCache',
+  'DawnWebGPUCache',
+  'GrShaderCache',
+  'ShaderCache',
+  'blob_storage',
+  'File System',
+  'Shared Dictionary',
+  'Service Worker',
+]);
+
+/** 客户端进程是否正在运行（运行中就不去碰它的配置） */
+function isClientRunning(exePath) {
+  const image = path.basename(exePath);
+  if (!image) return false;
+  try {
+    const out = execFileSync('tasklist', ['/FI', 'IMAGENAME eq ' + image, '/NH'], {
+      windowsHide: true,
+      timeout: 8000,
+      encoding: 'utf8',
+    });
+    return String(out || '').toLowerCase().includes(image.toLowerCase());
+  } catch (_) {
+    return false;
+  }
+}
+
+/** 复制客户端配置（跳过缓存目录），返回复制了多少字节 */
+function snapshotProfile(src, dest) {
+  let bytes = 0;
+  const copyDir = (from, to, depth) => {
+    fs.mkdirSync(to, { recursive: true });
+    for (const ent of fs.readdirSync(from, { withFileTypes: true })) {
+      if (depth === 0 && DURATION_SKIP_DIRS.has(ent.name)) continue;
+      const a = path.join(from, ent.name);
+      const b = path.join(to, ent.name);
+      if (ent.isDirectory()) {
+        copyDir(a, b, depth + 1);
+        continue;
+      }
+      if (!ent.isFile()) continue;
+      try {
+        const st = fs.statSync(a);
+        if (st.size > 30 * 1024 * 1024) continue; // 单文件超过 30MB 的基本都是缓存
+        fs.copyFileSync(a, b);
+        bytes += st.size;
+      } catch (_) {}
+    }
+  };
+  copyDir(src, dest, 0);
+  return bytes;
+}
+
+/** 清理读时长用的临时配置副本（里面是登录状态，不能长期留着） */
+function cleanupDurationTemps(all) {
+  const root = path.join(app.getPath('temp'), 'ccf-duration');
+  try {
+    if (all) {
+      fs.rmSync(root, { recursive: true, force: true });
+      return;
+    }
+    const now = Date.now();
+    for (const name of fs.readdirSync(root)) {
+      const p = path.join(root, name);
+      try {
+        if (now - fs.statSync(p).mtimeMs > 10 * 60 * 1000) {
+          fs.rmSync(p, { recursive: true, force: true });
+        }
+      } catch (_) {}
+    }
+  } catch (_) {}
+}
 
 function chromeUserAgent() {
   const ver = process.versions.chrome || '140.0.0.0';
@@ -1953,11 +2031,37 @@ async function readClientDurations(exePath, force) {
       ? path.join(meta.userDataPath, 'Partitions', slug)
       : meta.userDataPath;
 
+    if (!profile || !fs.existsSync(profile)) return { error: '客户端还没有登录过（找不到浏览器配置）' };
+
+    // 关键：绝不直接用原始配置。复制一份到临时目录再打开页面，
+    // 页面里的登录/登出、token 刷新都只影响副本，不会动客户端自己的登录状态。
+    if (isClientRunning(exePath)) {
+      return { error: '客户端正在运行，先关掉再刷新（避免影响登录状态）' };
+    }
+    const tempRoot = path.join(
+      app.getPath('temp'),
+      'ccf-duration',
+      Date.now() + '-' + Math.random().toString(16).slice(2)
+    );
+    cleanupDurationTemps(false); // 顺手清理上次留下的旧副本
+    try {
+      fs.mkdirSync(tempRoot, { recursive: true });
+      snapshotProfile(profile, tempRoot);
+    } catch (err) {
+      try {
+        fs.rmSync(tempRoot, { recursive: true, force: true });
+      } catch (_) {}
+      return { error: '复制登录状态失败：' + ((err && err.message) || err) };
+    }
+
     let ses;
     try {
-      ses = session.fromPath(profile, { cache: false });
+      ses = session.fromPath(tempRoot, { cache: false });
     } catch (_) {
-      return { error: '无法读取登录状态（客户端可能正在运行）' };
+      try {
+        fs.rmSync(tempRoot, { recursive: true, force: true });
+      } catch (_) {}
+      return { error: '无法读取登录状态' };
     }
 
     let win = null;
@@ -2029,6 +2133,16 @@ async function readClientDurations(exePath, force) {
     try {
       if (win && !win.isDestroyed()) win.destroy();
     } catch (_) {}
+
+    // 删掉临时副本（可能还被 session 占用，失败就稍后重试）
+    const cleanup = (left) => {
+      try {
+        fs.rmSync(tempRoot, { recursive: true, force: true });
+      } catch (_) {
+        if (left > 0) setTimeout(() => cleanup(left - 1), 2000);
+      }
+    };
+    cleanup(12);
 
     return result;
   })();
@@ -2186,6 +2300,9 @@ app.on('window-all-closed', () => {
 app.on('before-quit', () => {
   app.isQuitting = true;
   killChild();
+  try {
+    cleanupDurationTemps(true);
+  } catch (_) {}
 });
 
 // 便于自动化测试（正常运行时不会设置这个环境变量）
