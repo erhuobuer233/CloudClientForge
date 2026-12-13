@@ -49,7 +49,7 @@
     },
   });
 
-  if (btnRefresh) btnRefresh.addEventListener('click', () => view.refresh());
+  if (btnRefresh) btnRefresh.addEventListener('click', () => view.refresh(true));
   if (btnMain) btnMain.addEventListener('click', () => window.forgeGui.openMain());
   if (btnOpenMain) btnOpenMain.addEventListener('click', () => window.forgeGui.openMain());
   if (btnClose) btnClose.addEventListener('click', () => window.close());

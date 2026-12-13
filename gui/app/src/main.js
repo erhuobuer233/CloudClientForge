@@ -29,7 +29,8 @@ const APP_DIR = path.join(__dirname, '..');
 const APP_VERSION = app.getVersion();
 
 // 单实例：重复双击 exe 时聚焦已有窗口，而不是再开一个（以前会叠出好几个一样的窗口）
-const singleInstance = app.requestSingleInstanceLock();
+// （自测钩子下跳过，方便在应用已经开着的时候跑）
+const singleInstance = process.env.CCF_DURATION_SELFTEST ? true : app.requestSingleInstanceLock();
 if (!singleInstance) {
   app.quit();
 } else {
@@ -1553,6 +1554,187 @@ ipcMain.handle('gui:claim-run', async (e, exePaths) => {
   return { ok: results.every((r) => r.ok), results };
 });
 
+// ---------------------------------------------------------------- 时长（免费 / 付费 / 畅玩卡）
+
+const DURATION_TTL = 2 * 60 * 1000;   // 普通刷新的缓存时间；点「刷新」会强制重新读
+const DURATION_TIMEOUT = 15000;       // 单个客户端最多等多久
+const durationCache = new Map();      // exePath -> { ts, result }
+const durationReads = new Map();      // exePath -> Promise（避免重复开窗口）
+
+function chromeUserAgent() {
+  const ver = process.versions.chrome || '140.0.0.0';
+  return (
+    'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 ' +
+    `(KHTML, like Gecko) Chrome/${ver} Safari/537.36`
+  );
+}
+
+/** 客户端用的 partition 名字（登录状态在 %APPDATA%\\<产品>\\Partitions\\<slug>） */
+function readClientPartition(dir) {
+  try {
+    const src = fs.readFileSync(path.join(dir, 'app', 'src', 'main.js'), 'utf8');
+    const m = src.match(/const PARTITION = 'persist:([^']+)'/);
+    if (m) return m[1];
+  } catch (_) {}
+  return null;
+}
+
+/**
+ * 从页面捕获到的 JSON 里找时长。目前覆盖两种云游戏平台的返回结构：
+ *   · 鹰角系：wallet_info -> free_time_info / pay_time_info / play_card_info（秒 / 过期时间戳）
+ *   · manjuu 系：user/online 内的 userAssetDetail（分钟 / 畅玩卡剩余毫秒）
+ */
+function findDurationInHits(hits) {
+  const list = Array.isArray(hits) ? hits : [];
+  for (const h of list) {
+    let json = null;
+    try {
+      json = JSON.parse(h.body);
+    } catch (_) {
+      continue;
+    }
+    const data = json && json.data;
+    if (!data || typeof data !== 'object') continue;
+
+    if (data.free_time_info || data.pay_time_info || data.play_card_info) {
+      const seconds = (o) => Number(o && o.left_time_seconds) || 0;
+      const expire = Number(data.play_card_info && data.play_card_info.expire_time_seconds) || 0;
+      return {
+        freeMinutes: Math.floor(seconds(data.free_time_info) / 60),
+        paidMinutes: Math.floor(seconds(data.pay_time_info) / 60),
+        card: { active: expire * 1000 > Date.now(), expireAt: expire ? expire * 1000 : 0 },
+      };
+    }
+
+    const asset = data.userAssetDetail;
+    if (asset && (typeof asset.freeMinutesBalance === 'number' || typeof asset.paidMinutesBalance === 'number')) {
+      return {
+        freeMinutes: Number(asset.freeMinutesBalance) || 0,
+        paidMinutes: Number(asset.paidMinutesBalance) || 0,
+        card: { active: !!asset.unlimitedCardEffective, remainingMs: Number(asset.unlimitedCardRemainingMillis) || 0 },
+      };
+    }
+  }
+  return null;
+}
+
+/** 读出某个客户端的时长（短暂打开一个隐藏窗口，复用该客户端的登录状态） */
+async function readClientDurations(exePath, force) {
+  const cached = durationCache.get(exePath);
+  if (!force && cached && Date.now() - cached.ts < DURATION_TTL) return cached.result;
+  if (durationReads.has(exePath)) return durationReads.get(exePath);
+
+  const job = (async () => {
+    const dir = path.dirname(exePath);
+    let meta;
+    try {
+      meta = readClientMeta(dir);
+    } catch (_) {
+      return { error: '读不到客户端信息' };
+    }
+    if (!meta.url) return { error: '读不到入口网址' };
+
+    const slug = readClientPartition(dir);
+    const profile = slug && meta.userDataPath
+      ? path.join(meta.userDataPath, 'Partitions', slug)
+      : meta.userDataPath;
+
+    let ses;
+    try {
+      ses = session.fromPath(profile, { cache: false });
+    } catch (_) {
+      return { error: '无法读取登录状态（客户端可能正在运行）' };
+    }
+
+    let win = null;
+    const result = await new Promise((resolve) => {
+      let settled = false;
+      const done = (r) => {
+        if (settled) return;
+        settled = true;
+        resolve(r);
+      };
+      const timer = setTimeout(() => done({ error: '读取超时（可能未登录）' }), DURATION_TIMEOUT);
+
+      try {
+        win = new BrowserWindow({
+          show: false,
+          width: 1280,
+          height: 800,
+          webPreferences: {
+            session: ses,
+            // 这个窗口只加载官方页面、不暴露 Node；关闭隔离是为了让 preload
+            // 能记录页面自己的 fetch/XHR 返回（签名由页面自己算，我们不碰）。
+            sandbox: false,
+            contextIsolation: false,
+            nodeIntegration: false,
+            backgroundThrottling: false,
+            spellcheck: false,
+            preload: path.join(__dirname, 'duration-preload.js'),
+          },
+        });
+        win.webContents.setWindowOpenHandler(() => ({ action: 'deny' }));
+        win.webContents.setUserAgent(chromeUserAgent());
+
+        const poll = async () => {
+          if (settled) return;
+          try {
+            const hits = await win.webContents.executeJavaScript('window.__ccfHits || []', true);
+            const found = findDurationInHits(hits);
+            if (found) {
+              clearTimeout(timer);
+              return done(found);
+            }
+          } catch (_) {}
+          if (!settled) setTimeout(poll, 600);
+        };
+
+        win.loadURL(meta.url).catch(() => {});
+        setTimeout(poll, 900);
+      } catch (err) {
+        clearTimeout(timer);
+        done({ error: '读取失败：' + ((err && err.message) || err) });
+      }
+    });
+
+    try {
+      if (win && !win.isDestroyed()) win.destroy();
+    } catch (_) {}
+
+    return result;
+  })();
+
+  durationReads.set(exePath, job);
+  try {
+    const result = await job;
+    durationCache.set(exePath, { ts: Date.now(), result });
+    return result;
+  } finally {
+    durationReads.delete(exePath);
+  }
+}
+
+ipcMain.handle('gui:client-durations', async (_e, exePaths, opts) => {
+  const force = !!(opts && opts.force);
+  const list = Array.isArray(exePaths) ? exePaths : [];
+  const out = [];
+  for (const p of list) {
+    let safe = null;
+    try {
+      safe = clientsGuard(p);
+    } catch (_) {
+      out.push({ exePath: p, error: '路径无效' });
+      continue;
+    }
+    try {
+      out.push({ exePath: p, ...(await readClientDurations(safe, force)) });
+    } catch (err) {
+      out.push({ exePath: p, error: (err && err.message) || '读取失败' });
+    }
+  }
+  return out;
+});
+
 // ---------------------------------------------------------------- 运行缓存（单文件 exe 自解压目录）
 
 function dirSizeSync(root) {
@@ -1639,8 +1821,28 @@ ipcMain.handle('gui:delete-caches', (_e, targets) => {
 });
 // ---------------------------------------------------------------- 启动
 
+// 自测钩子：设置 CCF_DURATION_SELFTEST=<输出文件> 时，启动后读取所有客户端时长并退出
+// （正常使用不会设置这个环境变量）
+const DURATION_SELFTEST = process.env.CCF_DURATION_SELFTEST || '';
+
 if (!singleInstance) {
   // 已经有一个 CloudClientForge 在跑，本进程直接退出
+} else if (DURATION_SELFTEST) {
+  app.whenReady().then(async () => {
+    forgeRoot = findForgeRoot();
+    const out = [];
+    for (const it of listClients()) {
+      try {
+        out.push({ host: it.host, ...(await readClientDurations(it.exePath, true)) });
+      } catch (err) {
+        out.push({ host: it.host, error: (err && err.message) || String(err) });
+      }
+    }
+    try {
+      fs.writeFileSync(DURATION_SELFTEST, JSON.stringify(out, null, 2), 'utf8');
+    } catch (_) {}
+    app.exit(0);
+  });
 } else app.whenReady().then(() => {
   forgeRoot = findForgeRoot();
   createTray();
@@ -1649,9 +1851,15 @@ if (!singleInstance) {
 });
 
 app.on('window-all-closed', () => {
+  if (DURATION_SELFTEST) return; // 自测时窗口会全部关掉，但进程要继续跑完
   if (!tray) app.quit();
 });
 app.on('before-quit', () => {
   app.isQuitting = true;
   killChild();
 });
+
+// 便于自动化测试（正常运行时不会设置这个环境变量）
+if (process.env.CCF_EXPORT_INTERNALS) {
+  module.exports = { findDurationInHits, readClientDurations };
+}

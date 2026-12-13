@@ -18,6 +18,7 @@ contextBridge.exposeInMainWorld('forgeGui', {
   onExit: (cb) => ipcRenderer.on('forge:exit', (_e, payload) => cb(payload)),
 
   listClients: () => ipcRenderer.invoke('gui:list-clients'),
+  clientDurations: (paths, opts) => ipcRenderer.invoke('gui:client-durations', paths, opts),
   launchClient: (p) => ipcRenderer.invoke('gui:launch-client', p),
   reveal: (p) => ipcRenderer.invoke('gui:reveal', p),
   deleteClient: (p) => ipcRenderer.invoke('gui:client-delete', p),

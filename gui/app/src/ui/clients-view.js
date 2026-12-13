@@ -207,6 +207,8 @@
 
     // 更新：支持排队 + 行内进度条
     const updatingRows = new Map();   // exePath -> { btn, oldText, bar, fill, percent, guard, launch }
+    // 免费 / 付费时长、畅玩卡状态
+    const durationState = new Map();  // exePath -> { status: 'loading'|'ok'|'error', data, error, ts }
     // 跨进程更新监视：更新也可能由「关掉程序前启动的那个进程」继续跑
     let lastSig = '';
     let watching = false;
@@ -285,6 +287,87 @@
         entry.bar = bar;
         entry.fill = bar.querySelector('.client-progress-fill');
         if (entry.fill) entry.fill.style.width = entry.percent + '%';
+      }
+    }
+
+    // ---- 免费 / 付费时长、畅玩卡 ----
+    function fmtDuration(minutes) {
+      const m = Math.max(0, Math.round(Number(minutes) || 0));
+      if (m < 60) return m + ' 分钟';
+      const h = Math.floor(m / 60);
+      const mm = m % 60;
+      return mm ? h + ' 小时 ' + mm + ' 分' : h + ' 小时';
+    }
+
+    function durationText(item) {
+      const st = durationState.get(item.exePath);
+      if (!st) return '时长：—';
+      if (st.status === 'loading') return '时长读取中…';
+      if (st.status === 'error') return '时长：' + (st.error || '读取失败');
+      const d = st.data || {};
+      const parts = ['免费 ' + fmtDuration(d.freeMinutes), '付费 ' + fmtDuration(d.paidMinutes)];
+      const card = d.card || {};
+      if (card.active) {
+        if (card.remainingMs) {
+          const days = Math.floor(card.remainingMs / 86400000);
+          const hours = Math.floor((card.remainingMs % 86400000) / 3600000);
+          if (days > 0) parts.push('畅玩卡剩余 ' + days + ' 天' + (hours ? ' ' + hours + ' 小时' : ''));
+          else if (hours > 0) parts.push('畅玩卡剩余 ' + hours + ' 小时');
+          else parts.push('畅玩卡剩余不足 1 小时');
+        } else if (card.expireAt) {
+          const dt = new Date(card.expireAt);
+          const p = (n) => String(n).padStart(2, '0');
+          parts.push('畅玩卡至 ' + dt.getFullYear() + '-' + p(dt.getMonth() + 1) + '-' + p(dt.getDate()));
+        } else {
+          parts.push('畅玩卡已开通');
+        }
+      } else {
+        parts.push('畅玩卡未开通');
+      }
+      return parts.join(' · ');
+    }
+
+    function updateDurationRow(exePath) {
+      const rec = rowByPath.get(exePath);
+      if (!rec) return;
+      const el = rec.row.querySelector('.client-time');
+      if (el) el.textContent = durationText(rec.item);
+    }
+
+    /** 读取列表里这些客户端的时长；force=true 时忽略缓存（点「刷新」时用） */
+    async function loadDurations(list, force) {
+      if (!window.forgeGui.clientDurations) return;
+      const targets = (list || []).filter((it) => !it.updating && !it.placeholder);
+      if (!targets.length) return;
+
+      const now = Date.now();
+      const toRead = [];
+      for (const it of targets) {
+        const st = durationState.get(it.exePath);
+        const fresh = st && st.status === 'ok' && !force && now - (st.ts || 0) < 120000;
+        if (!fresh) {
+          durationState.set(it.exePath, { status: 'loading', ts: now });
+          updateDurationRow(it.exePath);
+          toRead.push(it.exePath);
+        }
+      }
+      if (!toRead.length) return;
+
+      try {
+        const res = await window.forgeGui.clientDurations(toRead, { force });
+        for (const r of res || []) {
+          if (r.error) durationState.set(r.exePath, { status: 'error', error: r.error, ts: Date.now() });
+          else durationState.set(r.exePath, { status: 'ok', data: r, ts: Date.now() });
+          updateDurationRow(r.exePath);
+        }
+      } catch (_) {
+        /* 读取失败时保留「读取中」会一直转，这里标记为失败 */
+        for (const p of toRead) {
+          if (!durationState.has(p) || durationState.get(p).status === 'loading') {
+            durationState.set(p, { status: 'error', error: '读取失败', ts: Date.now() });
+            updateDurationRow(p);
+          }
+        }
       }
     }
 
@@ -468,6 +551,10 @@
       sub.textContent = [item.host, fmtSize(item.size), verText].filter(Boolean).join(' · ');
       meta.appendChild(name);
       meta.appendChild(sub);
+      const timeLine = document.createElement('div');
+      timeLine.className = 'client-time';
+      timeLine.textContent = durationText(item);
+      meta.appendChild(timeLine);
 
       if (opts.isClaimEnabled && opts.isClaimEnabled(item)) {
         const claimBadge = document.createElement('span');
@@ -569,7 +656,7 @@
       return row;
     }
 
-    async function refresh() {
+    async function refresh(forceDurations) {
       if (refreshing) return;
       refreshing = true;
       try {
@@ -584,6 +671,7 @@
           if (emptyEl) emptyEl.classList.remove('hidden');
           if (subEl) subEl.textContent = '从 Cloudgame\\ 扫到的成品，双击卡片或点「启动」直接运行';
           syncRowProgress();
+          loadDurations(list, !!forceDurations);
           if (opts.onRefreshed) opts.onRefreshed(list);
           return;
         }
@@ -591,6 +679,7 @@
         if (subEl) subEl.textContent = `共 ${list.length} 个 · 双击卡片或点「启动」直接运行`;
         for (const item of list) listEl.appendChild(buildRow(item));
         syncRowProgress();
+        loadDurations(list, !!forceDurations);
         if (opts.onRefreshed) opts.onRefreshed(list);
       } finally {
         refreshing = false;
