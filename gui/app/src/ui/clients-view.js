@@ -10,13 +10,6 @@
  *   view.refresh();
  */
 (function () {
-  function fmtSize(b) {
-    if (!b) return '';
-    if (b >= 1024 * 1024 * 1024) return (b / 1024 / 1024 / 1024).toFixed(1) + ' GB';
-    if (b >= 1024 * 1024) return (b / 1024 / 1024).toFixed(1) + ' MB';
-    return Math.round(b / 1024) + ' KB';
-  }
-
   function fmtDate(ms) {
     if (!ms) return '';
     const d = new Date(ms);
@@ -544,17 +537,19 @@
       meta.className = 'client-meta';
       const name = document.createElement('div');
       name.className = 'client-name';
-      name.textContent = item.name;
-      const sub = document.createElement('div');
-      sub.className = 'client-sub';
-      const verText = item.clientVersion ? 'v' + item.clientVersion : '版本未知';
-      sub.textContent = [item.host, fmtSize(item.size), verText].filter(Boolean).join(' · ');
+      name.textContent = item.displayName || item.name;
       meta.appendChild(name);
-      meta.appendChild(sub);
+      // 旧版会显示「v1.4.4 → v1.4.5」徽标，版本号就不再单独占一行；
+      // 域名 / 大小这些文件夹信息不再显示。
+      if (!(item.outdated && item.canUpdate)) {
+        const sub = document.createElement('div');
+        sub.className = 'client-sub';
+        sub.textContent = item.clientVersion ? 'v' + item.clientVersion : '版本未知';
+        meta.appendChild(sub);
+      }
       const timeLine = document.createElement('div');
       timeLine.className = 'client-time';
       timeLine.textContent = durationText(item);
-      meta.appendChild(timeLine);
 
       if (opts.isClaimEnabled && opts.isClaimEnabled(item)) {
         const claimBadge = document.createElement('span');
@@ -641,6 +636,8 @@
       row.appendChild(icon);
       row.appendChild(meta);
       row.appendChild(actions);
+      // 时长单独占一整行，避免在窄列里被截断
+      row.appendChild(timeLine);
       // 更新中的卡片自带进度条（重启程序后也能看到，不依赖内存里的进度事件）
       if (item.updating) {
         const bar = document.createElement('div');

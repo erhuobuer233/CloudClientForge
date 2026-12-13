@@ -512,15 +512,19 @@ function listClients() {
       }
 
       let url = null;
+      let displayName = null;
       try {
         const src = fs.readFileSync(path.join(dir, 'app', 'src', 'main.js'), 'utf8');
-        const m = src.match(/const CLOUD_URL = '([^']+)'/);
-        if (m) url = m[1];
+        const mu = src.match(/const CLOUD_URL = '([^']+)'/);
+        if (mu) url = mu[1];
+        const md = src.match(/const DISPLAY_NAME = '((?:\\.|[^'\\])*)'/);
+        if (md) displayName = md[1].replace(/\\'/g, "'").replace(/\\\\/g, '\\');
       } catch (_) {}
 
       const item = {
         host: h.name,
         name: f.replace(/\.exe$/i, ''),
+        displayName,
         exePath,
         dir,
         size: st ? st.size : 0,
