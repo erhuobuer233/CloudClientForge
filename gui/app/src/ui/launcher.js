@@ -17,10 +17,9 @@
   const btnOpenMain = document.getElementById('btnOpenMain');
   const verText = document.getElementById('verText');
   const updateText = document.getElementById('updateText');
-  const btnCheckUpdate = document.getElementById('btnCheckUpdate');
+  const footSep = document.getElementById('footSep');
   const btnSettings = document.getElementById('btnSettings');
   const btnUpdateAll = document.getElementById('btnUpdateAll');
-  const btnCleanCache = document.getElementById('btnCleanCache');
   const btnUpdateNow = document.getElementById('btnUpdateNow');
 
   let theme = 'dark';
@@ -62,43 +61,53 @@
   let latestInfo = null;
   let updating = false;
 
-  async function checkUpdate() {
+  /** 有新版本时在底部显示提示 +「立即更新」；没有/失败则隐藏 */
+  function renderUpdate(res) {
     if (!updateText) return;
-    updateText.classList.remove('new');
-    updateText.textContent = '检查更新中…';
-    if (btnCheckUpdate) btnCheckUpdate.disabled = true;
-    try {
-      const res = await window.forgeGui.checkUpdate();
-      if (res && res.ok) {
-        if (verText) verText.textContent = 'v' + res.current;
-        if (res.newer) {
-          updateUrl = res.url;
-          latestInfo = res;
-          updateText.textContent = '发现新版本 v' + res.latest;
-          updateText.classList.add('new');
-          updateText.title = res.url;
-          if (btnUpdateNow && res.zipUrl) {
-            btnUpdateNow.classList.remove('hidden');
-            btnUpdateNow.textContent = '立即更新';
-          }
-        } else {
-          updateText.textContent = '已是最新版本';
-          updateUrl = null;
-          latestInfo = null;
-          if (btnUpdateNow) btnUpdateNow.classList.add('hidden');
-        }
-      } else {
-        updateText.textContent = '暂时无法检查更新';
-        updateUrl = null;
+    if (res && res.newer) {
+      updateUrl = res.url;
+      latestInfo = res;
+      updateText.textContent = '发现新版本 v' + res.latest;
+      updateText.classList.remove('hidden');
+      updateText.classList.add('new');
+      updateText.title = res.url;
+      if (footSep) footSep.classList.remove('hidden');
+      if (btnUpdateNow && res.zipUrl) {
+        btnUpdateNow.classList.remove('hidden');
+        btnUpdateNow.textContent = '立即更新';
       }
-    } catch (_) {
-      updateText.textContent = '暂时无法检查更新';
-    } finally {
-      if (btnCheckUpdate) btnCheckUpdate.disabled = false;
+    } else {
+      updateUrl = null;
+      latestInfo = null;
+      updateText.classList.add('hidden');
+      updateText.classList.remove('new');
+      if (footSep) footSep.classList.add('hidden');
+      if (btnUpdateNow) btnUpdateNow.classList.add('hidden');
     }
   }
 
-  if (btnCheckUpdate) btnCheckUpdate.addEventListener('click', () => checkUpdate());
+  /**
+   * 检查更新。
+   * silent=true（启动时自动检查）：只在发现新版本时显示；没新版本 / 失败都不显示。
+   * 返回结果给设置弹窗展示。
+   */
+  async function checkUpdate(silent) {
+    let res = null;
+    try {
+      res = await window.forgeGui.checkUpdate();
+    } catch (_) {
+      res = null;
+    }
+    if (res && res.ok && verText) verText.textContent = 'v' + res.current;
+    if (silent) {
+      if (res && res.ok && res.newer) renderUpdate(res);
+      else renderUpdate(null);
+    } else {
+      renderUpdate(res && res.ok && res.newer ? res : null);
+    }
+    return res || { ok: false };
+  }
+
   if (updateText) {
     updateText.addEventListener('click', () => {
       if (updateUrl) window.forgeGui.openExternal(updateUrl);
@@ -127,6 +136,15 @@
         </div>
         <div class="dialog-sub">在询问弹窗里勾选「记住我的选择」，也会保存到这里。</div>
         <div class="dialog-sub">提示：启动器读取时长时会打开客户端页面，这个过程等同于顺便登录并领取每日免费时长，无需再单独签到。</div>
+        <div class="settings-section">
+          <div class="dialog-body">版本 <b id="settingsVer">v—</b></div>
+          <div class="dialog-sub" id="settingsUpdateStatus">点击「检查更新」查看是否有新版本</div>
+          <div class="settings-tools">
+            <button class="mini-btn" data-act="check-update" type="button">检查更新</button>
+            <button class="mini-btn" data-act="cache" type="button">清理运行缓存</button>
+            <button class="mini-btn accent hidden" data-act="update-now" type="button">立即更新</button>
+          </div>
+        </div>
         <div class="dialog-actions">
           <button class="mini-btn" data-act="cancel" type="button">取消</button>
           <button class="mini-btn strong" data-act="ok" type="button">保存</button>
@@ -135,6 +153,44 @@
     overlay.querySelectorAll('input[name="closeAction"]').forEach((r) => {
       r.checked = r.value === cur;
     });
+
+    const statusEl = overlay.querySelector('#settingsUpdateStatus');
+    const verEl = overlay.querySelector('#settingsVer');
+    const btnCheck = overlay.querySelector('[data-act="check-update"]');
+    const btnUpdateHere = overlay.querySelector('[data-act="update-now"]');
+    if (verEl) verEl.textContent = 'v' + (window.__ccfVersion || '—');
+    if (btnCheck) {
+      btnCheck.addEventListener('click', async () => {
+        btnCheck.disabled = true;
+        if (statusEl) statusEl.textContent = '检查更新中…';
+        if (btnUpdateHere) btnUpdateHere.classList.add('hidden');
+        const res = await checkUpdate(true);
+        btnCheck.disabled = false;
+        if (res && res.ok) {
+          if (res.newer) {
+            if (statusEl) statusEl.textContent = '发现新版本 v' + res.latest;
+            if (btnUpdateHere && res.zipUrl) btnUpdateHere.classList.remove('hidden');
+          } else if (statusEl) {
+            statusEl.textContent = '已是最新版本';
+          }
+        } else if (statusEl) {
+          statusEl.textContent = '暂时无法检查更新';
+        }
+      });
+    }
+    if (btnUpdateHere) {
+      btnUpdateHere.addEventListener('click', () => {
+        close();
+        startUpdate();
+      });
+    }
+    const btnCacheHere = overlay.querySelector('[data-act="cache"]');
+    if (btnCacheHere) {
+      btnCacheHere.addEventListener('click', () => {
+        close();
+        openCacheDialog();
+      });
+    }
     const close = () => {
       overlay.classList.remove('show');
       setTimeout(() => overlay.remove(), 160);
@@ -405,7 +461,6 @@
 
   if (btnUpdateNow) btnUpdateNow.addEventListener('click', () => startUpdate());
   if (btnUpdateAll) btnUpdateAll.addEventListener('click', () => updateAll());
-  if (btnCleanCache) btnCleanCache.addEventListener('click', () => openCacheDialog());
   (async function init() {
     try {
       const s = await window.forgeGui.settings();
@@ -421,7 +476,8 @@
       }
     } catch (_) {}
     view.refresh();
-    checkUpdate();
+    // 启动时自动检测一次：只有发现新版本才在底部显示，没新版本或失败不显示
+    checkUpdate(true);
   })();
 
   // 窗口获得焦点时刷新一下（别人刚生成完，切过来就能看到）

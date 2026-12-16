@@ -1491,6 +1491,19 @@ body {
   accent-color: #8b7bff;
 }
 
+.settings-section {
+  margin-top: 16px;
+  padding-top: 12px;
+  border-top: 1px solid var(--stroke);
+}
+
+.settings-tools {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-top: 10px;
+}
+
 .dialog-check {
   display: flex;
   align-items: center;
