@@ -249,14 +249,40 @@ function createLauncherWindow() {
   launcherWindow.loadFile(path.join(__dirname, 'ui', 'launcher.html'));
   launcherWindow.once('ready-to-show', () => launcherWindow.show());
   launcherWindow.on('close', (e) => {
-    if (tray && !app.isQuitting) {
-      e.preventDefault();
-      hideToTray(launcherWindow);
-    }
+    if (app.isQuitting) return;
+    e.preventDefault();
+    handleLauncherClose(launcherWindow);
   });
   launcherWindow.on('closed', () => {
     launcherWindow = null;
   });
+}
+
+/** 完全退出程序 */
+function quitApp() {
+  app.isQuitting = true;
+  killChild();
+  app.quit();
+}
+
+/**
+ * 关闭启动器窗口时按设置处理：
+ *   closeAction = 'ask'（默认，弹窗询问并可选「记住我的选择」）/ 'tray'（最小化到托盘）/ 'quit'（直接退出）
+ */
+function handleLauncherClose(win) {
+  if (!win || win.isDestroyed()) return;
+  const action = readSettings().closeAction || 'ask';
+  if (!tray || action === 'quit') {
+    quitApp();
+    return;
+  }
+  if (action === 'tray') {
+    hideToTray(win);
+    return;
+  }
+  try {
+    win.webContents.send('gui:close-prompt');
+  } catch (_) {}
 }
 
 function createTray() {
@@ -684,6 +710,37 @@ let updateAbort = null;
 let updateCanceled = false;
 let updateWorkDir = null;
 
+/**
+ * 清理自更新用的临时目录：
+ *   all=true  全清（启动完成 / 新一轮更新开始）
+ *   all=false 只清 60 秒前的，避免误删正在用的
+ * 失败（文件被占用）一律忽略，下次再清。
+ */
+function cleanupUpdateWorkDirs(all) {
+  try {
+    const now = Date.now();
+    for (const ent of fs.readdirSync(UPDATE_ROOT, { withFileTypes: true })) {
+      const p = path.join(UPDATE_ROOT, ent.name);
+      try {
+        if (!all) {
+          if (now - fs.statSync(p).mtimeMs < 60 * 1000) continue;
+        }
+        fs.rmSync(p, { recursive: true, force: true });
+      } catch (_) {}
+    }
+  } catch (_) {}
+}
+
+/** 删除目录；被占用时稍后重试（下载流 / 文件句柄需要一点时间释放） */
+function removeDirLater(dir, tries) {
+  if (!dir) return;
+  try {
+    fs.rmSync(dir, { recursive: true, force: true });
+    return;
+  } catch (_) {}
+  if ((tries || 0) > 0) setTimeout(() => removeDirLater(dir, (tries || 0) - 1), 1500);
+}
+
 /** 中止所有在途下载请求（「取消下载」用） */
 function killActiveDownloads() {
   const list = updateAbort;
@@ -720,6 +777,7 @@ function netDownload(url, destFile, onProgress) {
     let settled = false;
     let connectTimer = null;
     let stallTimer = null;
+    let outStream = null;
     const clearTimers = () => {
       if (connectTimer) {
         clearTimeout(connectTimer);
@@ -734,6 +792,12 @@ function netDownload(url, destFile, onProgress) {
       if (settled) return;
       settled = true;
       clearTimers();
+      if (err && outStream) {
+        // 取消 / 出错时把写文件的句柄也释放掉，否则 update 目录会被占用
+        try {
+          outStream.destroy();
+        } catch (_) {}
+      }
       if (err) reject(err);
       else resolve(value);
     };
@@ -767,6 +831,7 @@ function netDownload(url, destFile, onProgress) {
         if (Date.now() - lastAt > 30000) abortWith(new Error('下载超时（长时间没有数据）'));
       }, 5000);
       const out = fs.createWriteStream(destFile);
+      outStream = out;
       res.on('data', (buf) => {
         got += buf.length;
         lastAt = Date.now();
@@ -894,9 +959,11 @@ ipcMain.handle('gui:update-run', async (e, info) => {
   let zipFile = null;
   try {
     fs.mkdirSync(UPDATE_ROOT, { recursive: true });
-    const dir = path.join(UPDATE_ROOT, version);
+    // 先清掉以前残留的更新目录（被占用的忽略）；这次用全新的目录名，
+    // 这样上一次「取消」留下的目录就算还占着，也不会影响这次更新。
+    cleanupUpdateWorkDirs(true);
+    const dir = path.join(UPDATE_ROOT, version + '-' + Date.now().toString(36));
     updateWorkDir = dir;
-    fs.rmSync(dir, { recursive: true, force: true });
     fs.mkdirSync(dir, { recursive: true });
     zipFile = path.join(dir, (info.zipName || 'update.zip'));
 
@@ -917,6 +984,7 @@ ipcMain.handle('gui:update-run', async (e, info) => {
     if (expectSha) {
       const actual = sha256File(zipFile);
       if (actual !== expectSha.toUpperCase()) {
+        removeDirLater(updateWorkDir, 5);
         return { ok: false, error: 'SHA256 校验失败（下载不完整？）' };
       }
     }
@@ -928,7 +996,10 @@ ipcMain.handle('gui:update-run', async (e, info) => {
       "Expand-Archive -LiteralPath '" + zipFile.replace(/'/g, "''") + "' -DestinationPath '" +
         outDir.replace(/'/g, "''") + "' -Force"
     );
-    if (code !== 0) return { ok: false, error: '解压失败（exit ' + code + '）' };
+    if (code !== 0) {
+      removeDirLater(updateWorkDir, 5);
+      return { ok: false, error: '解压失败（exit ' + code + '）' };
+    }
     if (updateCanceled) throw new Error('已取消更新');
 
     // zip 里是一层 CloudClientForge\ 目录
@@ -943,7 +1014,10 @@ ipcMain.handle('gui:update-run', async (e, info) => {
       "robocopy '" + srcRoot.replace(/'/g, "''") + "' '" + forgeRoot.replace(/'/g, "''") +
         "' /E /IS /IT /NFL /NDL /NJH /NJS /R:2 /W:1"
     );
-    if (rc >= 8) return { ok: false, error: '覆盖文件失败（robocopy exit ' + rc + '）' };
+    if (rc >= 8) {
+      removeDirLater(updateWorkDir, 5);
+      return { ok: false, error: '覆盖文件失败（robocopy exit ' + rc + '）' };
+    }
 
     const exePath = path.join(forgeRoot, 'CloudClientForge.exe');
     const srcExe = path.join(srcRoot, 'CloudClientForge.exe');
@@ -964,6 +1038,7 @@ ipcMain.handle('gui:update-run', async (e, info) => {
         'timeout /t 2 /nobreak >nul',
         'copy /y "' + srcExe + '" "' + exePath + '" >nul 2>&1',
         'start "" "' + exePath + '"',
+        'rmdir /s /q "' + dir + '" >nul 2>&1',
         'del "%~f0"',
       ];
       try {
@@ -974,6 +1049,8 @@ ipcMain.handle('gui:update-run', async (e, info) => {
       return { ok: true, version, restartViaScript: true };
     }
 
+    // 直接重启的情况：更新目录已经用完了，清掉
+    removeDirLater(updateWorkDir, 3);
     setTimeout(() => {
       try {
         if (fs.existsSync(exePath)) {
@@ -988,11 +1065,10 @@ ipcMain.handle('gui:update-run', async (e, info) => {
     return { ok: true, version };
   } catch (err) {
     if (updateCanceled) {
-      try {
-        if (updateWorkDir) fs.rmSync(updateWorkDir, { recursive: true, force: true });
-      } catch (_) {}
+      removeDirLater(updateWorkDir, 8);
       return { ok: false, canceled: true, error: '已取消更新' };
     }
+    removeDirLater(updateWorkDir, 5);
     return { ok: false, error: (err && err.message) || String(err) };
   } finally {
     updateAbort = null;
@@ -1412,6 +1488,27 @@ ipcMain.handle('gui:copy', (_e, text) => {
 ipcMain.on('gui:minimize', (e) => {
   const win = BrowserWindow.fromWebContents(e.sender);
   if (win && !win.isDestroyed()) win.minimize();
+});
+// 启动器的关闭按钮：按设置走「询问 / 最小化到托盘 / 直接退出」
+ipcMain.on('gui:request-close', (e) => {
+  const win = BrowserWindow.fromWebContents(e.sender);
+  handleLauncherClose(win);
+});
+// 询问弹窗里用户的选择；remember=true 时写入设置
+ipcMain.handle('gui:close-decide', (e, action, remember) => {
+  const act = action === 'quit' ? 'quit' : 'tray';
+  if (remember) {
+    const s = readSettings();
+    s.closeAction = act;
+    writeSettings(s);
+  }
+  if (act === 'quit') {
+    quitApp();
+  } else {
+    const win = BrowserWindow.fromWebContents(e.sender);
+    if (win && !win.isDestroyed()) hideToTray(win);
+  }
+  return true;
 });
 ipcMain.on('gui:close', (e) => {
   killChild();
@@ -2291,6 +2388,9 @@ if (!singleInstance) {
   createTray();
   createLauncherWindow(); // 启动器就是主窗口
   app.on('activate', () => showLauncherWindow());
+  // 上次自更新留下的临时目录（zip + 解压文件）在启动后清掉；稍等一会，
+  // 给「延时替换 exe」的脚本留出复制时间。
+  setTimeout(() => cleanupUpdateWorkDirs(true), 8000);
 });
 
 app.on('window-all-closed', () => {

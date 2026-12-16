@@ -49,4 +49,7 @@ contextBridge.exposeInMainWorld('forgeGui', {
 
   minimize: () => ipcRenderer.send('gui:minimize'),
   close: () => ipcRenderer.send('gui:close'),
+  requestClose: () => ipcRenderer.send('gui:request-close'),
+  closeDecide: (action, remember) => ipcRenderer.invoke('gui:close-decide', action, remember),
+  onClosePrompt: (cb) => ipcRenderer.on('gui:close-prompt', () => cb()),
 });
