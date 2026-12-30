@@ -3,10 +3,9 @@
 # 由 CloudClientForge 生成。用法（一条命令，缺文件夹版会自动生成）：
 #   powershell -ExecutionPolicy Bypass -File tools\build-client.ps1
 #
-# 说明：运行环境（electron / electron-builder）来自生成器的 toolchain：
+# 说明：运行环境（Electron 运行时 + asar 工具）来自生成器的 toolchain：
 #   @@TOOLCHAIN@@\node_modules
-# 如果那个目录被删掉了，可以在 app\ 里自己 `npm install`，然后把下面的
-# $eb 换成 app\node_modules\.bin\electron-builder.cmd。
+# 文件夹版是直接复制 Electron 运行时 + 放好 app 得到的，不需要 electron-builder，离线也能打包。
 
 $ErrorActionPreference = 'Stop'
 
@@ -19,8 +18,6 @@ $infoCs    = Join-Path $build 'PayloadInfo.cs'
 $out       = Join-Path $root '@@PRODUCT@@.exe'
 $csc       = 'C:\Windows\Microsoft.NET\Framework64\v4.0.30319\csc.exe'
 $toolchain = '@@TOOLCHAIN@@'
-$ebCli     = Join-Path $toolchain 'node_modules\electron-builder\out\cli\cli.js'
-$eb        = Join-Path $toolchain 'node_modules\.bin\electron-builder.cmd'
 
 if (-not (Test-Path $csc)) { throw "找不到 csc.exe：$csc" }
 
@@ -49,37 +46,63 @@ if (-not $needBuild) {
 }
 
 if ($needBuild) {
-    if (-not (Test-Path $ebCli) -and -not (Test-Path $eb)) {
-        throw "找不到 electron-builder：$eb`n请确认生成器的 toolchain 目录还在，或在 app\ 里自行 npm install。"
-    }
-    Write-Host '[0/4] 构建文件夹版（electron-builder）...'
+    Write-Host '[0/4] 组装文件夹版（直接复制 Electron 运行时，不依赖 electron-builder）...'
     Remove-Item Env:ELECTRON_RUN_AS_NODE -ErrorAction SilentlyContinue
 
-    # 优先用 node 直接跑 electron-builder 的 cli.js：不依赖 .bin 垫片，也不依赖 PATH 里的 node
-    $nodeExe = $null
-    $cmdNode = Get-Command node.exe -ErrorAction SilentlyContinue | Select-Object -First 1
-    if ($cmdNode) { $nodeExe = $cmdNode.Source }
-    if (-not $nodeExe) {
-        foreach ($p in @(
-            (Join-Path $env:ProgramFiles 'nodejs\node.exe'),
-            (Join-Path ${env:ProgramFiles(x86)} 'nodejs\node.exe'),
-            (Join-Path $env:LOCALAPPDATA 'Programs\nodejs\node.exe')
-        )) {
-            if ($p -and (Test-Path $p)) { $nodeExe = $p; break }
+    $electronDist = Join-Path $toolchain 'node_modules\electron\dist'
+    if (-not (Test-Path $tcElectron)) { throw "Electron 运行时缺失：$tcElectron" }
+
+    # 以前这里调 electron-builder：它首次运行要联网下载 7zip / winCodeSign，
+    # 在部分网络下会直接失败。其实 --win dir 要的就是「Electron 运行时 + app」，
+    # 自己复制即可，离线也能打包。
+    if (Test-Path $appDir) { Remove-Item $appDir -Recurse -Force }
+    New-Item -ItemType Directory -Force -Path $appDir | Out-Null
+    robocopy $electronDist $appDir /E /NFL /NDL /NJH /NJS /R:1 /W:1 | Out-Null
+    if ($LASTEXITCODE -ge 8) { throw "复制 Electron 运行时失败（robocopy exit $LASTEXITCODE）" }
+
+    $resDir = Join-Path $appDir 'resources'
+    $defaultApp = Join-Path $resDir 'default_app.asar'
+    if (Test-Path $defaultApp) { Remove-Item $defaultApp -Force -ErrorAction SilentlyContinue }
+
+    # 优先用 @electron/asar 打成 app.asar；没有或失败就直接放 resources\app 文件夹
+    $asarCli = Join-Path $toolchain 'node_modules\@electron\asar\bin\asar.js'
+    $asarOut = Join-Path $resDir 'app.asar'
+    $packed = $false
+    if (Test-Path $asarCli) {
+        $nodeExe = $null
+        $cmdNode = Get-Command node.exe -ErrorAction SilentlyContinue | Select-Object -First 1
+        if ($cmdNode) { $nodeExe = $cmdNode.Source }
+        if (-not $nodeExe) {
+            foreach ($p in @(
+                (Join-Path $env:ProgramFiles 'nodejs\node.exe'),
+                (Join-Path ${env:ProgramFiles(x86)} 'nodejs\node.exe'),
+                (Join-Path $env:LOCALAPPDATA 'Programs\nodejs\node.exe')
+            )) {
+                if ($p -and (Test-Path $p)) { $nodeExe = $p; break }
+            }
+        }
+        if ($nodeExe) {
+            & $nodeExe $asarCli pack $app $asarOut
+            if ($LASTEXITCODE -eq 0 -and (Test-Path $asarOut)) { $packed = $true }
+            else {
+                Write-Host "      [i] asar 打包失败（exit $LASTEXITCODE），改用文件夹方式"
+                if (Test-Path $asarOut) { Remove-Item $asarOut -Force -ErrorAction SilentlyContinue }
+            }
         }
     }
+    if (-not $packed) {
+        $appDest = Join-Path $resDir 'app'
+        if (Test-Path $appDest) { Remove-Item $appDest -Recurse -Force }
+        robocopy $app $appDest /E /NFL /NDL /NJH /NJS /R:1 /W:1 | Out-Null
+        if ($LASTEXITCODE -ge 8) { throw "复制 app 失败（robocopy exit $LASTEXITCODE）" }
+    }
 
-    $built = $false
-    if ($nodeExe -and (Test-Path $ebCli)) {
-        & $nodeExe $ebCli --win dir --projectDir $app
-        if ($LASTEXITCODE -eq 0) { $built = $true }
-        else { Write-Host "      [i] node + cli.js 失败（exit $LASTEXITCODE），改用 electron-builder.cmd 重试" }
-    }
-    if (-not $built -and (Test-Path $eb)) {
-        & $eb --win dir --projectDir $app
-        if ($LASTEXITCODE -eq 0) { $built = $true }
-    }
-    if (-not $built) { throw "electron-builder 失败（exit $LASTEXITCODE）" }
+    # electron.exe 改成产品名（单文件启动器按这个名字启动）。
+    # 注意改的是复制到 win-unpacked 里的那份，不能动 toolchain 里的原始 electron.exe。
+    $copiedExe = Join-Path $appDir 'electron.exe'
+    if (-not (Test-Path $copiedExe)) { throw "复制 Electron 运行时后找不到 $copiedExe" }
+    if (Test-Path $appExe) { Remove-Item $appExe -Force }
+    Move-Item $copiedExe $appExe -Force
 }
 
 Write-Host '[1/4] 压缩运行环境 ...'
