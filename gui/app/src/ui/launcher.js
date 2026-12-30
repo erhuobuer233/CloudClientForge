@@ -237,9 +237,11 @@
       setTimeout(() => overlay.remove(), 160);
     };
     overlay.addEventListener('click', async (e) => {
-      const act = e.target && e.target.dataset && e.target.dataset.act;
       if (e.target === overlay) return close();
-      if (!act || act === 'cancel') return close();
+      const act = e.target && e.target.dataset && e.target.dataset.act;
+      // 点复选框 / 文字（没有 data-act）不要当成「取消」关闭弹窗
+      if (!act) return;
+      if (act === 'cancel') return close();
       const remember = !!overlay.querySelector('#closeRemember').checked;
       try {
         await window.forgeGui.closeDecide(act, remember);
